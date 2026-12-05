@@ -463,7 +463,15 @@ def refresh(gh, repo, root, snapshot, now, *, bundle=None, downloads=MAX_DOWNLOA
                  "workflow_run": {"id": r.get("run_id")}, "stored": r} for r in old.values()]
     candidates = [a for a in rows if isinstance(a, dict) and isinstance(a.get("id"), int) and a.get("name") == ARTIFACT
                   and not a.get("expired") and _time(a.get("expires_at")) > now and (a.get("workflow_run") or {}).get("id") in window]
-    candidates = sorted(candidates, key=lambda a: (a.get("created_at") or "", a["id"]), reverse=True)[:MAX_RECORDS]
+    candidates = sorted(
+        candidates,
+        key=lambda a: (
+            (window.get((a.get("workflow_run") or {}).get("id")) or {}).get("channel") in ("daily", "release"),
+            a.get("created_at") or "",
+            a["id"],
+        ),
+        reverse=True,
+    )[:MAX_RECORDS]
     kept = {a["id"] for a in candidates}
     room = SITE_BYTES - sum(rep.get("bytes") or 0 for aid, r in old.items() if aid in kept for rep in r.get("reports", []) if rep.get("html"))
     records, fetched, downloaded = [], 0, 0
