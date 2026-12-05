@@ -38,6 +38,7 @@ INDEX = "site/data/e2e/index.json"
 VERSION = 4
 MAX_RECORDS = 20                  # newest unexpired artifacts that get records
 MAX_DOWNLOADS = 2                 # source artifact downloads per collection
+MAX_GATE_LOOKUPS = 12             # per-run artifact lookups for Nightly / Release gates
 ARTIFACT_BYTES = 128 * 1024 * 1024  # one compressed ZIP; release gates upload ~90 MB
 REPORT_BYTES = 40 * 1024 * 1024   # one report, including referenced journey directories
 SITE_BYTES = 256 * 1024 * 1024    # all attached reports together
@@ -462,6 +463,8 @@ def refresh(gh, repo, root, snapshot, now, *, bundle=None, downloads=MAX_DOWNLOA
         # Without a listing only the stored expiry can retire records.
         rows = [{"id": r["artifact_id"], "name": ARTIFACT, "expires_at": r.get("expires_at"), "created_at": r.get("created_at"),
                  "workflow_run": {"id": r.get("run_id")}, "stored": r} for r in old.values()]
+    line_refs = {l.get("ref") for l in (snapshot.get("lines") or []) if isinstance(l, dict) and isinstance(l.get("ref"), str) and l.get("ref")}
+    is_line_gate = lambda r: bool(r) and r.get("lane") in ("daily", "release") and (not line_refs or r.get("branch") in line_refs)
     if listing == "ok" and len(rows) >= 100:
         # High-frequency PR / merge-queue runs can crowd Nightly & Release artifacts off
         # the first 100-item page. Explicitly look up recent daily / release runs in the window.
@@ -469,10 +472,10 @@ def refresh(gh, repo, root, snapshot, now, *, bundle=None, downloads=MAX_DOWNLOA
         seen_arts = {a.get("id") for a in rows if isinstance(a, dict) and isinstance(a.get("id"), int)}
         seen_runs = {(a.get("workflow_run") or {}).get("id") for a in rows if isinstance(a, dict)}
         gate_runs = sorted(
-            (r for r in window.values() if r.get("lane") in ("daily", "release") and r.get("id") not in seen_runs),
+            (r for r in window.values() if is_line_gate(r) and r.get("id") not in seen_runs),
             key=lambda r: (r.get("created_at") or "", r.get("id") or 0),
             reverse=True,
-        )[:12]
+        )[:MAX_GATE_LOOKUPS]
         for run in gate_runs:
             try:
                 found = list(gh.get(f"/repos/{repo}/actions/runs/{run['id']}/artifacts", {"name": ARTIFACT, "per_page": 10}).get("artifacts", []))
@@ -489,7 +492,7 @@ def refresh(gh, repo, root, snapshot, now, *, bundle=None, downloads=MAX_DOWNLOA
     candidates = sorted(
         candidates,
         key=lambda a: (
-            (window.get((a.get("workflow_run") or {}).get("id")) or {}).get("lane") in ("daily", "release"),
+            is_line_gate(window.get((a.get("workflow_run") or {}).get("id"))),
             a.get("created_at") or "",
             a["id"],
         ),
