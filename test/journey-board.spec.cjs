@@ -636,16 +636,14 @@ async function expectTimelineFits(page, timeline) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
 }
 
-test('E2E matrix displays mocked slices without duplicating them in E2E records', async ({ page }) => {
+test('E2E page scopes strictly to Release and Nightly without merge-queue runs', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('/github-status-board/#tests');
-  const matrix = page.locator('#ui-e2e-matrix');
-  await expect(matrix).toBeVisible();
-  await expect(matrix).toContainText('mocked-standard');
-  await expect(matrix).toContainText('mocked-literature');
-  await expect(page.locator('#e2e-records .e2e-category')).toHaveCount(0);
+  await expect(page.locator('#ui-e2e-matrix')).toHaveCount(0);
+  await expect(page.locator('#e2e-records')).not.toContainText('L3 · Merge');
   await expect(page.locator('#e2e-records')).not.toContainText('desktop-evidence-desktop-runs-mocked');
+  await expect(page.locator('#legacy-real-e2e .ngw-board')).toBeVisible();
   expect(errors).toEqual([]);
 });
 

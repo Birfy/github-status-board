@@ -336,7 +336,12 @@ def build_snapshot(sync):
             # Tables are independent observations per producer group, not the
             # latest same-name artifact. Read durable history so busy CI cannot
             # push a less frequent group out of the 100-run current window.
+            # Only include runs from this branch line's own branch ref so personal
+            # validation branches, tags, or merge-queue runs never pollute main/release gates.
+            line_ref = line.get("ref")
+            own_branch = lambda r, ref=line_ref: (not ref) or r.get("branch") == ref
             table_runs = history.select("runs", lambda r, key=key: run_line.get(r["id"]) == key
+                                        and own_branch(r)
                                         and r["attempt"] == index[r["id"]]["attempt"])
             tests["data"]["summary_tables"] = summary_tables(table_runs)
             tests["data"]["summary_table_history"] = summary_table_history(table_runs, group_key="release")
@@ -344,7 +349,8 @@ def build_snapshot(sync):
             if perf_data:
                 tests["data"]["perf"] = perf_data
             daily = history.select("runs", lambda r, key=key: r.get("channel") == "daily"
-                                   and run_line.get(r["id"]) == key, limit=120)
+                                   and run_line.get(r["id"]) == key
+                                   and own_branch(r), limit=120)
             # The current CI window is capped at 100 runs and can lose yesterday's
             # readable report during a busy day. Score cards use the same durable
             # Daily history as their curves.
