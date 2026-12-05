@@ -636,11 +636,12 @@ async function expectTimelineFits(page, timeline) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
 }
 
-test('E2E page scopes strictly to Release and Nightly without merge-queue runs', async ({ page }) => {
+test('E2E page keeps quality charts while excluding PR and merge-queue runs', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('/github-status-board/#tests');
-  await expect(page.locator('#ui-e2e-matrix')).toHaveCount(0);
+  await expect(page.locator('#ui-e2e')).toBeVisible();
+  await expect(page.locator('#ui-e2e')).not.toContainText('gh-readonly-queue/');
   await expect(page.locator('#e2e-records')).not.toContainText('L3 · Merge');
   await expect(page.locator('#e2e-records')).not.toContainText('desktop-evidence-desktop-runs-mocked');
   await expect(page.locator('#legacy-real-e2e .ngw-board')).toBeVisible();

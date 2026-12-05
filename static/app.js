@@ -2028,11 +2028,12 @@
     }).sort((a, b) => (Date.parse(b.record.created_at || '') - Date.parse(a.record.created_at || '')) || Number(b.record.artifact_id) - Number(a.record.artifact_id));
   }
   const e2eHasData = (r) => r && r.totals.tests > 0;
-  // Runs of the quality board: a branch line shows that branch's own runs (including its merge
-  // queue); pull-request head branches are gated per PR and are not runs of the line itself.
+  // Runs of the quality board: strictly this branch line's own Nightly / Release runs
+  // (excluding PR head branches and merge-queue runs like gh-readonly-queue/*).
   function e2eBoardModel() {
     const view = STATE.uiE2eView, line = currentLine(STATE.snap), every = e2eRuns();
-    const all = line?.ref ? every.filter((r) => r.branch === line.ref || r.branch.startsWith(`gh-readonly-queue/${line.ref}/`)) : every;
+    const isLineGate = (r) => r.event !== 'pull_request' && r.event !== 'merge_group' && !String(r.branch || '').startsWith('gh-readonly-queue/');
+    const all = line?.ref ? every.filter((r) => r.branch === line.ref && isLineGate(r)) : every.filter(isLineGate);
     const branches = [...new Set(all.map((r) => r.branch).filter(Boolean))];
     const branchCounts = new Map();
     for (const r of all) if (r.branch) branchCounts.set(r.branch, (branchCounts.get(r.branch) || 0) + 1);
@@ -2521,16 +2522,18 @@
   function renderTests(sec, line) {
     const d = sec?.data;
     let html = sectionState(sec, 'E2E');
-    if (!d) return html;
     const history = e2eHistoryContent();
     html += `<nav class="ue2e-jump-nav" aria-label="E2E 页面分区导航">
+      <button type="button" data-ue2e-jump="ui-e2e">E2E 趋势</button>
+      <button type="button" data-ue2e-jump="ui-e2e-issues">问题与回退</button>
+      <button type="button" data-ue2e-jump="ui-e2e-matrix">用例矩阵</button>
+      <button type="button" data-ue2e-jump="ui-e2e-runs">逐次概览</button>
       <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>Release / Nightly 门禁</button>
       <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
     </nav>`;
+    html += uiE2eSection(d);
+    if (!d) return html;
     html += `<div id="e2e-records">${history}</div>`;
-    if (!history && !d.score_runs?.length && !Object.keys(d.score_history || {}).length && !d.score_report) {
-      html += testsInventoryTiles(d);
-    }
     html += `<div id="legacy-real-e2e">${realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report)}</div>`;
     return html;
   }
