@@ -1033,11 +1033,14 @@
     const view = STATE.nightlyView;
     const range = view.range === 7 ? 7 : 14;
 
-    // Collect daily Nightly runs from scoreRuns + CI daily lane
+    // Collect daily Nightly runs from scoreRuns + CI daily lane (strictly this branch line's own branch ref)
+    const lineRef = currentLine(STATE.snap)?.ref || '';
+    const ownBranch = (r) => !lineRef || !r?.branch || r.branch === lineRef;
     const runByDay = new Map();
     const ciDaily = (lineSection(STATE.snap, 'ci')?.data?.lanes?.lanes || []).find((l) => l.key === 'daily');
     for (const dayRuns of ciDaily?.days || []) {
       for (const r of dayRuns || []) {
+        if (!ownBranch(r)) continue;
         const dy = scoreDay(r.created_at);
         if (!dy) continue;
         const prev = runByDay.get(dy);
@@ -1047,6 +1050,7 @@
       }
     }
     for (const r of scoreRuns || []) {
+      if (!ownBranch(r)) continue;
       const dy = scoreDay(r.created_at);
       if (!dy) continue;
       const prev = runByDay.get(dy);
@@ -1369,11 +1373,10 @@
       <div class="sub e2e-case-file"><code>${esc(item.file)}</code></div>
       <ol class="e2e-timeline" aria-label="${esc(item.title)}的执行历史">${points}</ol></article>`;
   }
-  // --- E2E 门禁总览（方案 A：L3 / L4 / L5 门禁卡片 + 极简用例表 + 右侧详情抽屉）---
+  // --- E2E 门禁总览（方案 A：仅展示对应分支的 Release + Nightly 两个 Workflow 门禁 + 右侧详情抽屉）---
   const E2E_GATE_TIERS = [
-    { key: 'merge', label: 'L3 · Merge 门禁', short: 'L3' },
-    { key: 'daily', label: 'L4 · Daily 每日', short: 'L4' },
-    { key: 'release', label: 'L5 · Release 发布', short: 'L5' },
+    { key: 'release', label: 'Release 门禁（L5）', short: 'L5' },
+    { key: 'daily', label: 'Nightly 每日门禁（L4）', short: 'L4' },
   ];
   function e2eGateSuite(row) {
     const raw = row.name.raw || '';
@@ -1431,14 +1434,38 @@
   function e2eGateSection() {
     const d = lineSection(STATE.snap, 'tests')?.data;
     if (!d) return '';
-    const reports = (d.summary_tables ?? d.executed ?? []).filter((r) => r?.table);
-    const history = Array.isArray(d.summary_table_history) ? d.summary_table_history : [];
-    if (!reports.length) return '';
+    const lineRef = currentLine(STATE.snap)?.ref || '';
+    const ownBranch = (r) => !lineRef || !r?.branch || r.branch === lineRef;
+    const reports = (d.summary_tables ?? d.executed ?? []).filter((r) => r?.table && ownBranch(r));
+    const history = (Array.isArray(d.summary_table_history) ? d.summary_table_history : []).filter(ownBranch);
+    // Latest Release / Nightly workflow runs strictly on this branch line's own ref.
+    const latestLaneRun = (laneKey) => {
+      const lane = (lineSection(STATE.snap, 'ci')?.data?.lanes?.lanes || []).find((l) => l.key === laneKey);
+      let best = null;
+      for (const dayRuns of lane?.days || []) {
+        for (const r of dayRuns || []) {
+          if (!ownBranch(r)) continue;
+          if (!best || (Date.parse(r.created_at) || 0) > (Date.parse(best.created_at) || 0)) best = r;
+        }
+      }
+      if (laneKey === 'daily') {
+        for (const r of d.score_runs || []) {
+          if (!ownBranch(r)) continue;
+          if (!best || (Date.parse(r.created_at) || 0) > (Date.parse(best.created_at) || 0)) best = { ...r, id: r.run_id };
+        }
+      }
+      return best;
+    };
+    const latestRunByTier = { release: latestLaneRun('release'), daily: latestLaneRun('daily') };
+    const hasRealE2e = Boolean(d.score_runs?.length || Object.keys(d.score_history || {}).length || d.score_report);
+    const hasFailedWorkflow = hasRealE2e && ['release', 'daily'].some((k) => ['failure', 'timed_out'].includes(latestRunByTier[k]?.conclusion));
+    if (!reports.length && !hasFailedWorkflow) return '';
     const view = STATE.e2eGateView;
     const groupOf = (r) => r.table?.group?.key || '(ungrouped)';
     const latestByTier = new Map();
     for (const r of reports) {
       const key = groupOf(r);
+      if (key === 'merge') continue; // Merge-queue gates belong on the CI page, not E2E.
       if (!latestByTier.has(key) || (Date.parse(r.created_at) || 0) > (Date.parse(latestByTier.get(key).created_at) || 0)) {
         latestByTier.set(key, r);
       }
@@ -1446,28 +1473,45 @@
     const knownKeys = new Set(E2E_GATE_TIERS.map((t) => t.key));
     const customTiers = [...latestByTier.entries()]
       .filter(([k]) => !knownKeys.has(k) && k !== '(ungrouped)')
-      .map(([k, r]) => ({ key: k, label: r.table?.group?.label || k, short: k, report: r }));
-    const tiers = customTiers.length && !E2E_GATE_TIERS.some((t) => latestByTier.has(t.key))
+      .map(([k, r]) => ({ key: k, label: r.table?.group?.label || k, short: k, report: r, latestRun: null }));
+    const hasKnown = E2E_GATE_TIERS.some((t) => latestByTier.has(t.key));
+    const tiers = customTiers.length && !hasKnown
       ? customTiers
-      : [...E2E_GATE_TIERS.map((t) => ({ ...t, report: latestByTier.get(t.key) || null })), ...customTiers];
-    if (latestByTier.has('(ungrouped)')) tiers.push({ key: '(ungrouped)', label: '未分组（旧报告）', short: '旧', report: latestByTier.get('(ungrouped)') });
-    const availableTiers = tiers.filter((t) => t.report);
-    if (!availableTiers.some((t) => t.key === view.tier)) {
-      const troubled = availableTiers.find((t) => (t.report.totals?.failed || 0) > 0);
-      const release = availableTiers.find((t) => t.key === 'release');
-      view.tier = (troubled || release || availableTiers[0]).key;
+      : !hasKnown && latestByTier.has('(ungrouped)')
+        ? [{ key: '(ungrouped)', label: '用例执行记录', short: 'E2E', report: latestByTier.get('(ungrouped)'), latestRun: null }]
+        : [...E2E_GATE_TIERS.map((t) => ({ ...t, report: latestByTier.get(t.key) || null, latestRun: latestRunByTier[t.key] || null })), ...customTiers];
+    const isNewerFailed = (t) => {
+      const lr = t.latestRun;
+      if (!lr || !['failure', 'timed_out'].includes(lr.conclusion)) return false;
+      if (!t.report) return true;
+      return (Date.parse(lr.created_at) || 0) > (Date.parse(t.report.created_at) || 0);
+    };
+    const selectableTiers = tiers.filter((t) => t.report || t.latestRun);
+    if (!selectableTiers.length) return '';
+    const withReport = selectableTiers.filter((t) => t.report);
+    const activeLineKey = currentLine(STATE.snap)?.key || '';
+    if (view.lineKey !== activeLineKey) {
+      view.lineKey = activeLineKey;
+      view.tier = '';
       view.suite = 'ALL';
       view.caseRaw = '';
     }
-    const activeTier = tiers.find((t) => t.key === view.tier) || availableTiers[0];
-    const report = activeTier.report, table = report.table, totals = report.totals || {};
-    const toolKey = summaryColumn(table, 'tool calls', 'tool_calls');
-    const genTokKey = summaryColumn(table, 'generated tokens', 'generated_tokens');
-    const judgeTokKey = summaryColumn(table, 'judge tokens', 'judge_tokens');
-    const caseKey = summaryColumn(table, 'case', 'case');
-    const rawMap = new Map((table.rows || []).map((r) => [String(r[caseKey] || ''), r]));
+    if (!selectableTiers.some((t) => t.key === view.tier)) {
+      const troubled = withReport.find((t) => (t.report.totals?.failed || 0) > 0 || isNewerFailed(t));
+      const release = withReport.find((t) => t.key === 'release');
+      view.tier = (troubled || release || withReport[0] || selectableTiers[0]).key;
+      view.suite = 'ALL';
+      view.caseRaw = '';
+    }
+    const activeTier = tiers.find((t) => t.key === view.tier) || selectableTiers[0];
+    const report = activeTier.report, table = report?.table || null;
+    const toolKey = table ? summaryColumn(table, 'tool calls', 'tool_calls') : 'tool_calls';
+    const genTokKey = table ? summaryColumn(table, 'generated tokens', 'generated_tokens') : 'generated_tokens';
+    const judgeTokKey = table ? summaryColumn(table, 'judge tokens', 'judge_tokens') : 'judge_tokens';
+    const caseKey = table ? summaryColumn(table, 'case', 'case') : 'case';
+    const rawMap = new Map((table?.rows || []).map((r) => [String(r[caseKey] || ''), r]));
     const cleanVal = (v) => (v == null || /^(?:n\/a|na|null|none|[-—]|)$/i.test(String(v).trim()) ? '' : String(v).trim());
-    const rows = summaryRows(table).map((row) => {
+    const rows = table ? summaryRows(table).map((row) => {
       const rawRow = rawMap.get(row.name.raw) || {};
       const suite = e2eGateSuite(row);
       const extra = {
@@ -1476,23 +1520,38 @@
         judgeTokens: cleanVal(rawRow[judgeTokKey]),
       };
       return { ...row, suite: suite.key, suiteTag: suite.tag, extra, summaryMetric: e2eGateRowSummary(row, extra) };
-    }).sort((a, b) => (SUMMARY_ORDER[a.status] ?? 4) - (SUMMARY_ORDER[b.status] ?? 4) || a.name.title.localeCompare(b.name.title, 'zh-CN'));
+    }).sort((a, b) => (SUMMARY_ORDER[a.status] ?? 4) - (SUMMARY_ORDER[b.status] ?? 4) || a.name.title.localeCompare(b.name.title, 'zh-CN')) : [];
 
-    // Top 3 Gate Cards
+    // Gate Cards (Release + Nightly of this branch only)
     const gateCards = tiers.map((t) => {
-      const r = t.report, cnt = r?.totals || {};
+      const r = t.report, cnt = r?.totals || {}, newerFail = isNewerFailed(t), lr = t.latestRun;
       const executed = (cnt.tests || 0) - (cnt.skipped || 0);
       const rate = executed > 0 ? (cnt.passed / executed) * 100 : null;
       const isSelected = t.key === activeTier.key;
-      const tone = !r ? 'empty' : cnt.failed ? 'bad' : cnt.flaky ? 'warn' : cnt.tests ? 'good' : 'empty';
-      const statusBadge = !r ? badge('暂无数据', '') : cnt.failed ? badge(`阻断 · ${n(cnt.failed)} 失败`, 'bad') : cnt.flaky ? badge(`抖动 · ${n(cnt.flaky)} 重试`, 'warn') : badge('全部通过', 'good');
+      const tone = newerFail ? 'bad' : !r ? (lr?.conclusion === 'success' ? 'good' : 'empty') : cnt.failed ? 'bad' : cnt.flaky ? 'warn' : cnt.tests ? 'good' : 'empty';
+      const statusBadge = newerFail ? badge('最新运行失败', 'bad')
+        : !r ? (lr ? conclusionBadge(lr.conclusion) : badge('暂无数据', ''))
+        : cnt.failed ? badge(`阻断 · ${n(cnt.failed)} 失败`, 'bad')
+        : cnt.flaky ? badge(`抖动 · ${n(cnt.flaky)} 重试`, 'warn')
+        : badge('全部通过', 'good');
+      const mainNum = newerFail ? '失败' : r ? `${n(cnt.passed ?? 0)}<small> / ${n(cnt.tests ?? 0)}</small>` : '—';
+      const subText = newerFail
+        ? `Run #${lr.id || lr.run_id} 未产出汇总 · ${shortDateTime(lr.created_at)}`
+        : r ? `${rate != null ? `通过率 ${pct(rate)}` : '无有效用例'} · ${shortDateTime(r.created_at)}`
+        : lr ? `Run #${lr.id || lr.run_id} · ${shortDateTime(lr.created_at)}` : '当前分支暂无该工作流记录';
       const inner = `<div class="e2eg-card-top"><span class="e2eg-card-title"><span class="e2eg-dot ${tone}" aria-hidden="true"></span>${esc(t.label)}</span>${statusBadge}</div>
-        <div class="e2eg-card-body"><div class="e2eg-card-num">${r ? `${n(cnt.passed ?? 0)}<small> / ${n(cnt.tests ?? 0)}</small>` : '—'}</div>
-        <div class="e2eg-card-sub">${r ? `${rate != null ? `通过率 ${pct(rate)}` : '无有效用例'} · ${esc(shortDateTime(r.created_at))}` : '当前分支线暂无该层记录'}</div></div>`;
-      return r
+        <div class="e2eg-card-body"><div class="e2eg-card-num">${mainNum}</div>
+        <div class="e2eg-card-sub">${esc(subText)}</div></div>`;
+      return (r || lr)
         ? `<button type="button" class="e2eg-card ${tone}${isSelected ? ' on' : ''}" data-e2eg-tier="${esc(t.key)}" aria-pressed="${isSelected}">${inner}</button>`
         : `<div class="e2eg-card empty" aria-disabled="true">${inner}</div>`;
     }).join('');
+
+    const newerFailBanner = isNewerFailed(activeTier) ? (() => {
+      const lr = activeTier.latestRun;
+      const href = lr.url || '';
+      return `<div class="ngw-diag bad"><strong>最新 ${esc(activeTier.label)} 运行失败（未产出用例汇总）：</strong>分支 <code>${esc(lr.branch || lineRef || '—')}</code> · ${/^https:\/\//.test(href) ? link(href, `Run #${esc(lr.id || lr.run_id)} ↗`) : `Run #${esc(lr.id || lr.run_id)}`} · ${esc(shortDateTime(lr.created_at))}${report ? `（下方仍可参考上一次已产出汇总的 Run #${esc(report.run_id)}）` : '。'}</div>`;
+    })() : '';
 
     // Suite breakdown
     const suiteStats = new Map();
@@ -1644,54 +1703,24 @@
     const filters = `<div class="filters e2eg-filters"><div class="seg" role="group" aria-label="按结果筛选">${[['', '全部'], ['failed', '失败'], ['flaky', '重试'], ['passed', '通过']].map(([k, lbl]) => `<button type="button" class="${stFilter === k ? 'on' : ''}" data-e2eg-status="${k}">${lbl} <span class="num">${n(countOf(k))}</span></button>`).join('')}</div><input type="search" data-e2eg-q value="${esc(view.q)}" placeholder="搜索用例、spec 文件" aria-label="搜索 L3/L4/L5 用例"></div>`;
 
     return `<div class="e2eg-board">
-      <div class="e2eg-cards" role="tablist" aria-label="L3 / L4 / L5 门禁层级">${gateCards}</div>
+      <div class="e2eg-cards" role="tablist" aria-label="Release / Nightly 门禁">${gateCards}</div>
       <div class="card e2eg-panel">
-        ${suiteBar}
-        ${filters}
-        <div class="e2eg-split">
+        ${newerFailBanner}
+        ${report ? `${suiteBar}${filters}<div class="e2eg-split">
           <div class="e2eg-list-wrap">
             <div class="e2eg-list-head"><span>${esc(activeTier.label)} 用例（失败优先）</span><span class="num">${n(filtered.length)} / ${n(rows.length)}</span></div>
             <div class="e2eg-list">${listHtml}</div>
           </div>
           <aside class="e2eg-drawer" aria-label="用例详情">${drawerHtml}</aside>
-        </div>
+        </div>` : empty('当前分支该工作流暂无可展示的用例明细表')}
       </div>
     </div>`;
   }
 
   function e2eHistoryContent() {
     const gateHtml = e2eGateSection();
-    const groups = e2eCaseGroups(), filter = STATE.e2eFilter, records = e2eRecords();
-    const count = groups.reduce((sum, g) => sum + g.cases.length, 0);
-    // Every retained slice is already in the matrix and no L3/L4/L5 gate tables exist: omit section.
-    if (!gateHtml && STATE.e2e && !count) return '';
-    const subParts = [];
-    if (gateHtml) subParts.push('L3 / L4 / L5 门禁状态与用例详情');
-    if (count) subParts.push(`${n(groups.length)} 个补充类别 · ${n(count)} 个用例`);
-    let html = sectionHead('E2E 执行记录', subParts.join(' · ') || 'L3 / L4 / L5 门禁状态与执行历史');
-    if (gateHtml) html += gateHtml;
-    if (!count) {
-      if (!gateHtml && !STATE.e2e) return html + `<div class="card">${empty('尚未读取到 E2E 执行记录')}</div>`;
-      return html;
-    }
-    const options = ['', ...E2E_ORDER].map(k => `<option value="${k}"${filter.status === k ? ' selected' : ''}>${k ? `最新${E2E_NAME[k]}` : '全部结果'}</option>`).join('');
-    html += `<div class="filters e2e-filters"><select data-e2e-filter="status" aria-label="按最新结果筛选">${options}</select><input type="search" data-e2e-filter="q" value="${esc(filter.q)}" placeholder="搜索类别、用例、文件" aria-label="搜索用例"></div>`;
-    const loading = records.filter(r => STATE.e2eLoading.has(e2eDataKey(r))).length;
-    const errors = records.filter(r => STATE.e2eErrors.has(e2eDataKey(r))).length;
-    if (loading) html += `<div class="muted" role="status">正在读取 ${n(loading)} 份执行记录…</div>`;
-    if (errors) html += `<div class="muted" role="status">${n(errors)} 份执行记录暂不可读取，已展示其余可用用例。</div>`;
-    const q = filter.q.trim().toLowerCase();
-    const visible = groups.map(g => ({...g, cases: g.cases.filter(c => (!filter.status || c.history.at(-1).c.status === filter.status)
-      && (!q || `${g.slice} ${c.title} ${c.file}`.toLowerCase().includes(q)))})).filter(g => g.cases.length);
-    html += `<div class="e2e-legend" aria-label="执行状态图例">${E2E_ORDER.map(status => `<span><span class="e2e-status-mark ${status}" aria-hidden="true">${E2E_MARK[status]}</span>${E2E_NAME[status]}</span>`).join('')}</div>`;
-    html += visible.map(g => {
-      // Search/filter opens matches without overwriting the user's collapse choice.
-      const open = Boolean(q || filter.status) || !STATE.e2eCollapsed.has(g.slice);
-      const id = `e2e-category-${encodeURIComponent(g.slice)}`;
-      return `<section class="card e2e-category" data-e2e-slice="${esc(g.slice)}"><h3><button type="button" class="e2e-category-toggle" data-e2e-category="${esc(g.slice)}" aria-expanded="${open}" aria-controls="${esc(id)}"><span class="e2e-category-chevron" aria-hidden="true"></span><span>${esc(g.slice)}</span> <span class="sub">${n(g.cases.length)} 个用例</span></button></h3><div id="${esc(id)}"${open ? '' : ' hidden'}>${g.cases.map(e2eHistoryCase).join('')}</div></section>`;
-    }).join('');
-    if (!visible.length && !loading) html += empty(count ? '没有符合条件的用例' : '该分支线暂时没有可展示的用例执行历史');
-    return html;
+    if (!gateHtml) return '';
+    return sectionHead('Release / Nightly 门禁执行记录', '仅展示当前分支自身的 Release（L5）与 Nightly（L4）两个工作流，排除 PR 与合并队列') + gateHtml;
   }
   function renderE2EHistory() {
     const box = $('#e2e-records');
@@ -2492,18 +2521,16 @@
   function renderTests(sec, line) {
     const d = sec?.data;
     let html = sectionState(sec, 'E2E');
+    if (!d) return html;
     const history = e2eHistoryContent();
     html += `<nav class="ue2e-jump-nav" aria-label="E2E 页面分区导航">
-      <button type="button" data-ue2e-jump="ui-e2e">E2E 趋势</button>
-      <button type="button" data-ue2e-jump="ui-e2e-issues">问题与回退</button>
-      <button type="button" data-ue2e-jump="ui-e2e-matrix">用例矩阵</button>
-      <button type="button" data-ue2e-jump="ui-e2e-runs">逐次概览</button>
-      <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>E2E 执行记录</button>
+      <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>Release / Nightly 门禁</button>
       <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
     </nav>`;
-    html += uiE2eSection(d);
-    if (!d) return html;
     html += `<div id="e2e-records">${history}</div>`;
+    if (!history && !d.score_runs?.length && !Object.keys(d.score_history || {}).length && !d.score_report) {
+      html += testsInventoryTiles(d);
+    }
     html += `<div id="legacy-real-e2e">${realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report)}</div>`;
     return html;
   }
