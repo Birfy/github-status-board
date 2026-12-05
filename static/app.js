@@ -52,7 +52,7 @@
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
   const loadCovSort = () => { try { return localStorage.getItem(COV_SORT_KEY) === 'lines' ? 'lines' : 'name'; } catch (e) { return 'name'; } };
-  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), e2eGateView: { tier: '', suite: 'ALL', status: '', q: '', caseRaw: '', metric: 'score' }, nightlyView: { range: 14, day: '', tileId: '', metric: '' }, nightlyRunJobs: {}, nightlyRunLoading: new Set(), perfView: { machine: '', gate: 'all', range: 14, day: '', metric: 'chat', comp: '', demo: true }, summaryView: { tab: '', case: '', metric: 'score', status: '', q: '' }, uiE2eView: { branches: [], range: 14, runId: '', filter: 'all', category: '', q: '' }, pollTimer: null };
+  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), e2eGateView: { tier: '', suite: 'ALL', status: '', q: '', caseRaw: '', metric: 'score', range: 7 }, nightlyView: { range: 14, day: '', tileId: '', metric: '' }, nightlyRunJobs: {}, nightlyRunLoading: new Set(), perfView: { machine: '', gate: 'all', range: 14, day: '', metric: 'chat', comp: '', demo: true }, summaryView: { tab: '', case: '', metric: 'score', status: '', q: '' }, uiE2eView: { branches: [], range: 14, runId: '', filter: 'all', category: '', q: '' }, pollTimer: null };
   const returnParams = new URLSearchParams(location.search);
   const returnFocus = { line: returnParams.get('returnLine'), caseName: returnParams.get('returnCase'), pending: !!returnParams.get('returnCase'),
     e2eKey: returnParams.get('returnE2E'), e2ePending: !!returnParams.get('returnE2E') };
@@ -982,9 +982,32 @@
       <div class="real-trends">${trends}</div></article>`;
   }
   // --- Nightly 门禁全景健康墙（方案 6+：7/14天时光轴 + 健康色块墙 + 底部智能检查器）---
+  function recentCalendarDays(endDay, count) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(endDay || ''));
+    if (!m) return [];
+    const end = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    const out = [];
+    for (let i = count - 1; i >= 0; i--) {
+      out.push(new Date(end - i * 86400000).toISOString().slice(0, 10));
+    }
+    return out;
+  }
+  function renderRowHistStrip(entries, activeDay = '') {
+    if (!entries.length) return '';
+    const cells = entries.map((e) => `<i class="row-hist-cell ${e.status}${activeDay && e.day === activeDay ? ' cur' : ''}" title="${esc(e.tip)}"></i>`).join('');
+    const ran = entries.filter((e) => e.status !== 'empty').length;
+    const passed = entries.filter((e) => e.status === 'good').length;
+    const countText = ran ? `${passed}/${ran}` : '—';
+    return `<span class="row-hist-wrap" title="近 ${entries.length} 天执行情况（旧 → 新）"><span class="row-hist-strip">${cells}</span><span class="row-hist-num">${countText}</span></span>`;
+  }
   function nightlyJobBucket(name) {
     const raw = String(name || '');
     const low = raw.toLowerCase();
+    const realShard = raw.match(/real e2e\s*\(([^)]+)\)/i);
+    if (realShard) {
+      const tag = realShard[1].trim();
+      return { group: 'L4 Real E2E 分片', short: tag.replace(/^research-/i, 'R') };
+    }
     if (/l4\/l5 real e2e|real e2e|account for real|freeze real|select ci policy|stamp the build|check for a successful|freeze mocked/.test(low)) return null;
     if (/\bl1\b|static check/.test(low)) return { group: '基础门禁', short: 'L1' };
     if (/\but\b/.test(low)) return { group: '基础门禁', short: 'UT' };
@@ -1108,21 +1131,102 @@
       return 'empty';
     };
 
-    // Build pipeline job tiles for the selected day (if loaded)
+    // Build pipeline job tiles for the selected day (with template fallback + e2e-results L2 Mocked overlay)
     const jobKey = activeRun?.run_id ? `${activeRun.run_id}-${activeRun.attempt || 1}` : '';
     const rawJobs = jobKey ? (STATE.nightlyRunJobs[jobKey] || []) : [];
+    let templateJobs = [];
+    if (!rawJobs.length) {
+      for (const dy of [...visibleDays].reverse()) {
+        if (dy === activeDay) continue;
+        const r = runByDay.get(dy);
+        if (!r?.run_id) continue;
+        const k = `${r.run_id}-${r.attempt || 1}`;
+        if (STATE.nightlyRunJobs[k]?.length) { templateJobs = STATE.nightlyRunJobs[k]; break; }
+        if (STATE.nightlyRunJobs[k] === undefined) { loadNightlyRunJobs(r.run_id, r.attempt || 1); break; }
+      }
+    }
+    const e2eSliceBucket = (slice) => {
+      const s = String(slice || '').toLowerCase();
+      if (/desktop/.test(s)) return { short: 'Desk', name: 'L2 Mocked · Desktop & UI-ST' };
+      if (/standard-journeys/.test(s)) return { short: 'Jrn', name: 'L2 Mocked · standard-journeys' };
+      if (/standard-config/.test(s)) return { short: 'Cfg', name: 'L2 Mocked · standard-config' };
+      if (/literature/.test(s)) return { short: 'Lit', name: 'L2 Mocked · literature' };
+      if (/research/.test(s)) return { short: 'Res', name: 'L2 Mocked · research' };
+      if (/governed/.test(s)) return { short: 'Gov', name: 'L2 Mocked · governed' };
+      return null;
+    };
+    const dayE2eRec = (STATE.e2e?.records || []).find((rec) => rec?.status === 'ready' && rec.reports?.length && (
+      (activeRun?.run_id && String(rec.run_id) === String(activeRun.run_id))
+      || (!activeRun?.run_id && ownBranch(rec) && rec.event !== 'pull_request' && rec.event !== 'merge_group' && scoreDay(rec.created_at) === activeDay)
+    )) || null;
+    const e2eL2Map = new Map();
+    for (const rep of dayE2eRec?.reports || []) {
+      const b = e2eSliceBucket(rep.slice);
+      if (!b) continue;
+      const cur = e2eL2Map.get(b.short) || { short: b.short, name: b.name, tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0, slices: [] };
+      const t = rep.totals || {};
+      cur.tests += Number(t.tests) || 0;
+      cur.passed += Number(t.passed) || 0;
+      cur.failed += Number(t.failed) || 0;
+      cur.flaky += Number(t.flaky) || 0;
+      cur.skipped += Number(t.skipped) || 0;
+      cur.slices.push({ slice: rep.slice, totals: t });
+      e2eL2Map.set(b.short, cur);
+    }
     const jobGroups = new Map();
     const jobTiles = [];
-    for (const j of rawJobs) {
+    const srcJobs = rawJobs.length ? rawJobs : templateJobs;
+    const isTemplate = !rawJobs.length && templateJobs.length > 0;
+    const seenJobTile = new Set();
+    for (const j of srcJobs) {
       const bucket = nightlyJobBucket(j.name);
       if (!bucket) continue;
-      const st = j.conclusion === 'success' ? 'good' : j.conclusion === 'skipped' ? 'empty' : ['failure', 'timed_out'].includes(j.conclusion) ? 'bad' : 'warn';
-      const failedSteps = (j.steps || []).filter((s) => s.conclusion && !['success', 'skipped'].includes(s.conclusion)).map((s) => s.name);
-      const tile = { id: `job:${j.name}`, short: bucket.short, name: j.name, group: bucket.group, kind: 'job', status: st, job: j, failedSteps };
+      const tid = `job:${bucket.group}:${bucket.short}`;
+      if (seenJobTile.has(tid)) continue;
+      seenJobTile.add(tid);
+      const e2eSum = bucket.group === 'L2 Mocked' ? e2eL2Map.get(bucket.short) || null : null;
+      let st = isTemplate
+        ? 'empty'
+        : j.conclusion === 'success' ? 'good' : j.conclusion === 'skipped' ? 'empty' : ['failure', 'timed_out'].includes(j.conclusion) ? 'bad' : 'warn';
+      if (e2eSum && (isTemplate || st === 'empty')) {
+        st = e2eSum.failed > 0 ? 'bad' : e2eSum.flaky > 0 ? 'warn' : e2eSum.passed > 0 ? 'good' : 'empty';
+      }
+      const failedSteps = isTemplate ? [] : (j.steps || []).filter((s) => s.conclusion && !['success', 'skipped'].includes(s.conclusion)).map((s) => s.name);
+      const tile = { id: `job:${j.name}`, short: bucket.short, name: j.name, group: bucket.group, kind: 'job', status: st, job: isTemplate ? null : j, pendingSync: isTemplate, e2eSummary: e2eSum, e2eRecord: dayE2eRec, failedSteps };
       jobTiles.push(tile);
       if (!jobGroups.has(bucket.group)) jobGroups.set(bucket.group, []);
       jobGroups.get(bucket.group).push(tile);
     }
+    for (const [short, e2eSum] of e2eL2Map) {
+      const tid = `job:L2 Mocked:${short}`;
+      if (seenJobTile.has(tid)) continue;
+      seenJobTile.add(tid);
+      const st = e2eSum.failed > 0 ? 'bad' : e2eSum.flaky > 0 ? 'warn' : e2eSum.passed > 0 ? 'good' : 'empty';
+      const tile = { id: tid, short, name: e2eSum.name, group: 'L2 Mocked', kind: 'job', status: st, job: null, pendingSync: false, e2eSummary: e2eSum, e2eRecord: dayE2eRec, failedSteps: [] };
+      jobTiles.push(tile);
+      if (!jobGroups.has('L2 Mocked')) jobGroups.set('L2 Mocked', []);
+      jobGroups.get('L2 Mocked').push(tile);
+    }
+    if (jobGroups.has('L4 Real E2E 分片')) {
+      jobGroups.get('L4 Real E2E 分片').sort((a, b) => {
+        if (a.short === 'basic') return -1;
+        if (b.short === 'basic') return 1;
+        const na = Number(a.short.replace(/^R/i, '')), nb = Number(b.short.replace(/^R/i, ''));
+        return (Number.isFinite(na) && Number.isFinite(nb)) ? na - nb : a.short.localeCompare(b.short);
+      });
+    }
+
+    // Compact clickable summary cards for pipeline groups (clicking lists each item in the inspector below)
+    const PIPE_ORDER = ['基础门禁', 'L2 Mocked', '多端产物', 'L4 Real E2E 分片'];
+    const STATUS_RANK = { bad: 0, warn: 1, good: 2, empty: 3 };
+    const pipeGroupTiles = PIPE_ORDER.filter((k) => jobGroups.has(k)).map((k) => {
+      const items = [...jobGroups.get(k)].sort((a, b) => (STATUS_RANK[a.status] ?? 4) - (STATUS_RANK[b.status] ?? 4));
+      const bad = items.filter((t) => t.status === 'bad').length;
+      const warn = items.filter((t) => t.status === 'warn').length;
+      const good = items.filter((t) => t.status === 'good').length;
+      const status = bad ? 'bad' : warn ? 'warn' : good ? 'good' : 'empty';
+      return { id: `jobgroup:${k}`, short: k, name: k, group: k, kind: 'jobgroup', status, bad, warn, good, total: items.length, items };
+    });
 
     // Group Real E2E tiles by family
     const caseGroups = new Map();
@@ -1131,7 +1235,7 @@
       caseGroups.get(c.group).push({ ...c, kind: 'case', status: caseDayStatus(c, activeDay) });
     }
 
-    const allTiles = [...jobTiles, ...[...caseGroups.values()].flat()];
+    const allTiles = [...pipeGroupTiles, ...[...caseGroups.values()].flat()];
     if (!allTiles.some((t) => t.id === view.tileId)) {
       const firstBad = allTiles.find((t) => t.status === 'bad') || allTiles.find((t) => t.status === 'warn') || allTiles.find((t) => t.kind === 'case' && t.status !== 'empty') || allTiles[0];
       view.tileId = firstBad?.id || '';
@@ -1177,10 +1281,21 @@
       return `<div class="ngw-group"><div class="ngw-group-head"><span>${esc(title)}</span><strong class="${countCls}">${n(gGood)}/${n(list.length)}</strong></div><div class="ngw-tiles">${tilesHtml}</div></div>`;
     };
 
-    const wallGroupsHtml = [
-      ...['基础门禁', 'L2 Mocked', '多端产物'].filter((k) => jobGroups.has(k)).map((k) => renderGroupBox(k, jobGroups.get(k))),
-      ...[...caseGroups].map(([k, list]) => renderGroupBox(k, list)),
-    ].join('');
+    const pipeCardsHtml = pipeGroupTiles.length ? `<div class="ngw-pipe-cards" role="group" aria-label="Nightly 门禁分组">${pipeGroupTiles.map((g) => {
+      const on = selected && selected.id === g.id;
+      const cntCls = g.bad ? 'bad-text' : g.warn ? 'ue2e-flaky-text' : g.good ? 'good-text' : 'muted';
+      const sub = g.bad ? `${n(g.bad)} 失败${g.warn ? ` · ${n(g.warn)} 重试` : ''} · ${n(g.good)} 通过`
+        : g.warn ? `${n(g.warn)} 重试/异常 · ${n(g.good)} 通过`
+        : g.good === g.total ? '全部通过'
+        : g.good ? `${n(g.good)} 通过 · ${n(g.total - g.good)} 未运行`
+        : 'Job 明细待同步';
+      return `<button type="button" class="ngw-pipe-card ${g.status}${on ? ' on' : ''}" data-ngw-tile="${esc(g.id)}" aria-pressed="${on}">
+        <div class="ngw-pipe-top"><span class="ngw-pipe-name"><span class="e2eg-dot ${g.status}" aria-hidden="true"></span>${esc(g.name)}</span><strong class="${cntCls}">${n(g.good)}/${n(g.total)}</strong></div>
+        <div class="ngw-pipe-sub"><span>${esc(sub)}</span><span class="ngw-pipe-act">${on ? '查看中 ›' : '明细 ›'}</span></div>
+      </button>`;
+    }).join('')}</div>` : '';
+
+    const wallGroupsHtml = [...caseGroups].map(([k, list]) => renderGroupBox(k, list)).join('');
 
     // 3) Bottom Smart Inspector
     let inspectorHtml = `<div class="muted">${empty('点击上方任意方块查看详情')}</div>`;
@@ -1258,27 +1373,85 @@
             ${trendSvg || '<div class="muted real-trend-empty">还没有可画的数值</div>'}
           </div>
         </div>`;
-    } else if (selected && selected.kind === 'job') {
-      const j = selected.job;
-      const stBadge = conclusionBadge(j.conclusion);
-      const jobHref = j.url || activeRun?.url || '';
-      const diagHtml = selected.failedSteps.length
-        ? `<div class="ngw-diag bad"><strong>失败步骤：</strong>${esc(selected.failedSteps.join(' → '))}</div>`
-        : selected.status === 'bad' ? `<div class="ngw-diag bad"><strong>Job 失败：</strong>结论为 ${esc(CONCLUSION_NAME[j.conclusion] || j.conclusion)}，请点击右侧按钮查看完整 GitHub Job 日志。</div>` : '';
+    } else if (selected && selected.kind === 'jobgroup') {
+      const g = selected;
+      // Preload jobs for visibleDays so each item's 7/14-day history strip populates automatically.
+      for (const dy of visibleDays) {
+        const r = runByDay.get(dy);
+        if (r?.run_id) loadNightlyRunJobs(r.run_id, r.attempt || 1);
+      }
+      const stBadge = g.bad ? badge(`${n(g.bad)} 失败 · ${n(g.good)}/${n(g.total)} 通过`, 'bad')
+        : g.warn ? badge(`${n(g.warn)} 重试/异常 · ${n(g.good)}/${n(g.total)} 通过`, 'warn')
+        : g.good ? badge(`${n(g.good)}/${n(g.total)} 通过`, 'good')
+        : badge('Job 明细待同步', '');
+      const runHref = activeRun?.url || dayE2eRec?.run_url || '';
+      const rowsHtml = g.items.map((item) => {
+        const j = item.job, e2eSum = item.e2eSummary;
+        const rowBadge = item.status === 'bad' ? badge('失败', 'bad')
+          : item.status === 'warn' ? badge(e2eSum?.flaky ? '重试' : '异常', 'warn')
+          : item.status === 'good' ? badge('通过', 'good')
+          : badge(j?.conclusion === 'skipped' ? '跳过' : '待同步', '');
+        const sub = item.failedSteps.length ? `失败步骤：${item.failedSteps.join(' → ')}`
+          : e2eSum ? e2eSum.slices.map((s) => `${s.slice} (${s.totals?.passed ?? 0}/${s.totals?.tests ?? 0})`).join(' · ')
+          : j ? (CONCLUSION_NAME[j.conclusion] || j.conclusion || '—')
+          : `Run #${activeRun?.run_id || '—'} 待同步`;
+        const metric = e2eSum ? `${n(e2eSum.passed)} / ${n(e2eSum.tests)}${e2eSum.failed ? ` · ${n(e2eSum.failed)} 失败` : e2eSum.flaky ? ` · ${n(e2eSum.flaky)} 重试` : ''}`
+          : j?.duration_s != null ? dur(j.duration_s) : '—';
+        const href = j?.url || item.e2eRecord?.run_url || activeRun?.url || '';
+        const stripEntries = visibleDays.map((dy) => {
+          const r = runByDay.get(dy);
+          const dk = r?.run_id ? `${r.run_id}-${r.attempt || 1}` : '';
+          const dJobs = dk ? (STATE.nightlyRunJobs[dk] || []) : [];
+          const match = dJobs.find((dj) => {
+            const b = nightlyJobBucket(dj.name);
+            return b && b.group === item.group && b.short === item.short;
+          });
+          let st = 'empty', lbl = '未运行 / 待同步';
+          if (match) {
+            st = match.conclusion === 'success' ? 'good' : match.conclusion === 'skipped' ? 'empty' : ['failure', 'timed_out'].includes(match.conclusion) ? 'bad' : 'warn';
+            lbl = CONCLUSION_NAME[match.conclusion] || match.conclusion || '未知';
+          } else if (item.group === 'L2 Mocked') {
+            const rec = (STATE.e2e?.records || []).find((er) => er?.status === 'ready' && er.reports?.length && (
+              (r?.run_id && String(er.run_id) === String(r.run_id))
+              || (!r?.run_id && ownBranch(er) && er.event !== 'pull_request' && er.event !== 'merge_group' && scoreDay(er.created_at) === dy)
+            ));
+            if (rec) {
+              let f = 0, fl = 0, p = 0;
+              for (const rep of rec.reports || []) {
+                const b = e2eSliceBucket(rep.slice);
+                if (b && b.short === item.short) { f += Number(rep.totals?.failed) || 0; fl += Number(rep.totals?.flaky) || 0; p += Number(rep.totals?.passed) || 0; }
+              }
+              if (f + fl + p > 0) {
+                st = f > 0 ? 'bad' : fl > 0 ? 'warn' : 'good';
+                lbl = f > 0 ? `失败 ${f}` : fl > 0 ? `重试 ${fl}` : `通过 ${p}`;
+              }
+            }
+          }
+          return { day: dy, status: st, tip: `${dy.slice(5, 10)} · ${lbl}${r?.run_id ? ` · Run #${r.run_id}` : ''}` };
+        });
+        const stripHtml = renderRowHistStrip(stripEntries, activeDay);
+        return `<div class="e2eg-row ${item.status === 'bad' ? 'failed' : item.status === 'warn' ? 'flaky' : item.status === 'good' ? 'passed' : 'skipped'} ngw-job-row">
+          <div class="e2eg-row-main">
+            <div class="e2eg-row-top">${rowBadge}<span class="stabs-tag">${esc(item.short)}</span><span class="e2eg-row-title" title="${esc(item.name)}">${esc(item.name)}</span></div>
+            <div class="e2eg-row-sub"><code>${esc(sub)}</code></div>
+          </div>
+          <div class="e2eg-row-right">
+            ${stripHtml}
+            <span class="e2eg-row-metric">${esc(metric)}</span>
+            ${/^https:\/\//.test(href) ? link(href, '日志 ↗', ' class="e2eg-row-action"') : ''}
+          </div>
+        </div>`;
+      }).join('');
+      const pendingNote = g.items.every((i) => i.pendingSync && !i.e2eSummary)
+        ? `<div class="ngw-diag warn"><strong>该日 Run #${esc(activeRun?.run_id || '—')} 的 Job 明细尚在同步队列中：</strong>可点击上方前一日查看完整历史，或直接点击右侧查看 GitHub Run。</div>` : '';
       inspectorHtml = `<div class="ngw-insp-head">
-          <div class="ngw-insp-title"><span class="stabs-tag">${esc(selected.group)}</span>${stBadge}<h4>${esc(selected.name)}</h4></div>
+          <div class="ngw-insp-title"><span class="stabs-tag">Nightly 分组</span>${stBadge}<h4>${esc(g.name)}</h4></div>
           <div class="e2eg-actions">
-            ${/^https:\/\//.test(jobHref) ? link(jobHref, '查看 GitHub Job 日志 ↗', ' class="btn primary"') : ''}
-            ${/^https:\/\//.test(activeRun?.url || '') && activeRun.url !== jobHref ? link(activeRun.url, `GitHub Run #${esc(activeRun.run_id)} ↗`, ' class="btn"') : ''}
+            ${/^https:\/\//.test(runHref) ? link(runHref, `GitHub Run #${esc(activeRun?.run_id || dayE2eRec?.run_id || '')} ↗`, ' class="btn primary"') : ''}
           </div>
         </div>
-        ${diagHtml}
-        <div class="ngw-job-kpis">
-          <div class="e2eg-kpi"><span>Job 结论</span><strong>${esc(CONCLUSION_NAME[j.conclusion] || j.conclusion || '—')}</strong></div>
-          <div class="e2eg-kpi"><span>所属阶段</span><strong>${esc(selected.group)}</strong></div>
-          <div class="e2eg-kpi"><span>耗时</span><strong>${j.duration_s != null ? esc(dur(j.duration_s)) : '—'}</strong></div>
-          <div class="e2eg-kpi"><span>所属 Run</span><strong>#${esc(activeRun?.run_id || '—')}</strong></div>
-        </div>`;
+        ${pendingNote}
+        <div class="ngw-job-list">${rowsHtml}</div>`;
     }
 
     return `${html}<div class="ngw-board">
@@ -1294,6 +1467,7 @@
           <div class="ngw-wall-title"><h3>${esc(activeDay || '最新')} 全景健康墙</h3>${wallSummaryBadge}</div>
           <div class="ngw-legend"><span><i class="ngw-lg good"></i>通过</span><span><i class="ngw-lg bad"></i>失败</span><span><i class="ngw-lg warn"></i>评分异常</span><span><i class="ngw-lg empty"></i>未运行</span><span class="muted">· 色块底条 = 近 ${n(range)} 天轨迹</span></div>
         </div>
+        ${pipeCardsHtml}
         <div class="ngw-groups">${wallGroupsHtml}</div>
       </div>
       <div class="card ngw-inspector" aria-label="选中项详情检查器">${inspectorHtml}</div>
@@ -1373,10 +1547,9 @@
       <div class="sub e2e-case-file"><code>${esc(item.file)}</code></div>
       <ol class="e2e-timeline" aria-label="${esc(item.title)}的执行历史">${points}</ol></article>`;
   }
-  // --- E2E 门禁总览（方案 A：仅展示对应分支的 Release + Nightly 两个 Workflow 门禁 + 右侧详情抽屉）---
+  // --- Release 门禁执行记录（方案 A：仅展示对应分支的 Release（L5）门禁 + 右侧详情抽屉）---
   const E2E_GATE_TIERS = [
     { key: 'release', label: 'Release 门禁（L5）', short: 'L5' },
-    { key: 'daily', label: 'Nightly 每日门禁（L4）', short: 'L4' },
   ];
   function e2eGateSuite(row) {
     const raw = row.name.raw || '';
@@ -1438,7 +1611,7 @@
     const ownBranch = (r) => !lineRef || !r?.branch || r.branch === lineRef;
     const reports = (d.summary_tables ?? d.executed ?? []).filter((r) => r?.table && ownBranch(r));
     const history = (Array.isArray(d.summary_table_history) ? d.summary_table_history : []).filter(ownBranch);
-    // Latest Release / Nightly workflow runs strictly on this branch line's own ref.
+    // Latest Release workflow run strictly on this branch line's own ref.
     const latestLaneRun = (laneKey) => {
       const lane = (lineSection(STATE.snap, 'ci')?.data?.lanes?.lanes || []).find((l) => l.key === laneKey);
       let best = null;
@@ -1448,24 +1621,18 @@
           if (!best || (Date.parse(r.created_at) || 0) > (Date.parse(best.created_at) || 0)) best = r;
         }
       }
-      if (laneKey === 'daily') {
-        for (const r of d.score_runs || []) {
-          if (!ownBranch(r)) continue;
-          if (!best || (Date.parse(r.created_at) || 0) > (Date.parse(best.created_at) || 0)) best = { ...r, id: r.run_id };
-        }
-      }
       return best;
     };
-    const latestRunByTier = { release: latestLaneRun('release'), daily: latestLaneRun('daily') };
+    const latestRunByTier = { release: latestLaneRun('release') };
     const hasRealE2e = Boolean(d.score_runs?.length || Object.keys(d.score_history || {}).length || d.score_report);
-    const hasFailedWorkflow = hasRealE2e && ['release', 'daily'].some((k) => ['failure', 'timed_out'].includes(latestRunByTier[k]?.conclusion));
+    const hasFailedWorkflow = hasRealE2e && ['failure', 'timed_out'].includes(latestRunByTier.release?.conclusion);
     if (!reports.length && !hasFailedWorkflow) return '';
     const view = STATE.e2eGateView;
     const groupOf = (r) => r.table?.group?.key || '(ungrouped)';
     const latestByTier = new Map();
     for (const r of reports) {
       const key = groupOf(r);
-      if (key === 'merge') continue; // Merge-queue gates belong on the CI page, not E2E.
+      if (key === 'merge' || key === 'daily') continue; // Merge belongs on CI; Nightly has its own panoramic board.
       if (!latestByTier.has(key) || (Date.parse(r.created_at) || 0) > (Date.parse(latestByTier.get(key).created_at) || 0)) {
         latestByTier.set(key, r);
       }
@@ -1593,17 +1760,38 @@
     }
     const selected = filtered.find((r) => r.name.raw === view.caseRaw) || filtered[0] || null;
 
-    // Left list
+    // Left list (with per-case 7/14-day history strip)
+    const gateRange = view.range === 14 ? 14 : 7;
+    const latestReportDay = beijingParts(report?.created_at || '').day;
+    const gateDays = latestReportDay ? recentCalendarDays(latestReportDay, gateRange) : [];
     const listHtml = filtered.length ? filtered.map((row) => {
       const isSel = selected && row.name.raw === selected.name.raw;
       const st = SUMMARY_STATUS[row.status] || [row.status || '—', ''];
       const sub = row.name.file ? `${row.name.file}${row.name.describe ? ` · ${row.name.describe}` : ''}` : row.suite;
+      let stripHtml = '';
+      if (gateDays.length) {
+        const rowRealPts = e2eGateRealPoints(d, row.name.raw);
+        const rowDots = e2eGateHistoryDots(report, history, table, row.name.raw, rowRealPts);
+        const byDay = new Map();
+        for (const pt of rowDots) {
+          const dy = beijingParts(pt.created_at).day;
+          if (dy) byDay.set(dy, pt);
+        }
+        const entries = gateDays.map((dy) => {
+          const pt = byDay.get(dy);
+          if (!pt) return { day: dy, status: 'empty', tip: `${dy.slice(5, 10)} · 未运行` };
+          const cls = pt.status === 'failed' ? 'bad' : pt.status === 'flaky' ? 'warn' : pt.status === 'passed' ? 'good' : 'empty';
+          const lbl = SUMMARY_STATUS[pt.status]?.[0] || pt.status;
+          return { day: dy, status: cls, tip: `${dy.slice(5, 10)} · ${lbl}${pt.run_id ? ` · run #${pt.run_id}` : ''}` };
+        });
+        stripHtml = renderRowHistStrip(entries);
+      }
       return `<button type="button" class="e2eg-row ${esc(row.status)}${isSel ? ' on' : ''}" data-e2eg-case="${esc(row.name.raw)}" aria-pressed="${isSel}">
         <div class="e2eg-row-main">
           <div class="e2eg-row-top">${badge(st[0], st[1])}<span class="stabs-tag">${esc(row.suiteTag)}</span><span class="e2eg-row-title" title="${esc(row.name.title)}">${esc(row.name.title)}</span></div>
           <div class="e2eg-row-sub"><code>${esc(sub)}</code></div>
         </div>
-        <div class="e2eg-row-right"><span class="e2eg-row-metric">${esc(row.summaryMetric)}</span><span class="e2eg-row-action">${isSel ? '查看中 ›' : '详情 ›'}</span></div>
+        <div class="e2eg-row-right">${stripHtml}<span class="e2eg-row-metric">${esc(row.summaryMetric)}</span><span class="e2eg-row-action">${isSel ? '查看中 ›' : '详情 ›'}</span></div>
       </button>`;
     }).join('') : empty(rows.length ? '没有符合条件的用例' : '该层级暂无用例数据');
 
@@ -1655,7 +1843,7 @@
           if (!availMetrics.some((m) => m.key === view.metric)) view.metric = availMetrics[0].key;
           const activeMetric = availMetrics.find((m) => m.key === view.metric) || availMetrics[0];
           const mIdx = SUMMARY_METRICS.indexOf(activeMetric);
-          const pts = obs.map((p) => ({ value: p.values[mIdx], created_at: p.created_at, run_id: p.run_id, url: p.url }));
+          const pts = obs.map((p, index) => ({ index, value: p.values[mIdx], created_at: p.created_at, run_id: p.run_id, url: p.url }));
           const latestVal = selected.values[mIdx];
           trendHtml = `<div class="e2eg-drawer-trend">
             <div class="e2eg-drawer-trend-head"><span>历史指标趋势（近 ${n(pts.length)} 次${latestVal != null ? ` · 最新 ${esc(activeMetric.format(latestVal))}` : ''}）</span></div>
@@ -1700,10 +1888,10 @@
         ${actions ? `<div class="e2eg-actions">${actions}</div>` : ''}`;
     }
 
-    const filters = `<div class="filters e2eg-filters"><div class="seg" role="group" aria-label="按结果筛选">${[['', '全部'], ['failed', '失败'], ['flaky', '重试'], ['passed', '通过']].map(([k, lbl]) => `<button type="button" class="${stFilter === k ? 'on' : ''}" data-e2eg-status="${k}">${lbl} <span class="num">${n(countOf(k))}</span></button>`).join('')}</div><input type="search" data-e2eg-q value="${esc(view.q)}" placeholder="搜索用例、spec 文件" aria-label="搜索 L3/L4/L5 用例"></div>`;
+    const filters = `<div class="filters e2eg-filters"><div class="seg" role="group" aria-label="按结果筛选">${[['', '全部'], ['failed', '失败'], ['flaky', '重试'], ['passed', '通过']].map(([k, lbl]) => `<button type="button" class="${stFilter === k ? 'on' : ''}" data-e2eg-status="${k}">${lbl} <span class="num">${n(countOf(k))}</span></button>`).join('')}</div><div class="seg" role="group" aria-label="切换近 7/14 天状态条">${[7, 14].map((r) => `<button type="button" class="${gateRange === r ? 'on' : ''}" data-e2eg-range="${r}">近 ${r} 天</button>`).join('')}</div><input type="search" data-e2eg-q value="${esc(view.q)}" placeholder="搜索用例、spec 文件" aria-label="搜索 L3/L4/L5 用例"></div>`;
 
     return `<div class="e2eg-board">
-      <div class="e2eg-cards" role="tablist" aria-label="Release / Nightly 门禁">${gateCards}</div>
+      <div class="e2eg-cards" role="tablist" aria-label="Release 门禁">${gateCards}</div>
       <div class="card e2eg-panel">
         ${newerFailBanner}
         ${report ? `${suiteBar}${filters}<div class="e2eg-split">
@@ -1720,13 +1908,14 @@
   function e2eHistoryContent() {
     const gateHtml = e2eGateSection();
     if (!gateHtml) return '';
-    return sectionHead('Release / Nightly 门禁执行记录', '仅展示当前分支自身的 Release（L5）与 Nightly（L4）两个工作流，排除 PR 与合并队列') + gateHtml;
+    return sectionHead('Release 执行记录', '仅展示当前分支自身的 Release（L5）门禁执行记录') + gateHtml;
   }
   function renderE2EHistory() {
     const box = $('#e2e-records');
     if (!box) return;
     // Step documents feed both the timeline below and the quality board above it.
     rerenderUiE2e();
+    rerenderNightlyWall();
     const focus = document.activeElement, key = focus?.dataset?.e2eFilter, isGateQ = focus?.matches?.('[data-e2eg-q]'), pos = focus?.selectionStart;
     const content = e2eHistoryContent();
     box.innerHTML = content;
@@ -1870,7 +2059,7 @@
     return points;
   }
   function summaryTrendChart(points, metric) {
-    const measured = points.filter((point) => point.value != null);
+    const measured = points.map((point, index) => ({ ...point, index: point.index ?? index })).filter((point) => point.value != null);
     if (!measured.length) return `<div class="muted stabs-chart-empty">没有可用的 ${esc(metric.label)}数值</div>`;
     const w = 640, h = 200, left = 56, right = 16, top = 14, bottom = 30;
     const low = Math.min(...measured.map((point) => point.value)), high = Math.max(...measured.map((point) => point.value));
@@ -2528,7 +2717,7 @@
       <button type="button" data-ue2e-jump="ui-e2e-issues">问题与回退</button>
       <button type="button" data-ue2e-jump="ui-e2e-matrix">用例矩阵</button>
       <button type="button" data-ue2e-jump="ui-e2e-runs">逐次概览</button>
-      <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>Release / Nightly 门禁</button>
+      <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>Release 执行记录</button>
       <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
     </nav>`;
     html += uiE2eSection(d);
@@ -3225,7 +3414,7 @@
       rerenderNightlyWall();
       return;
     }
-    const e2eg = ev.target.closest('[data-e2eg-tier], [data-e2eg-suite], [data-e2eg-status], [data-e2eg-case], [data-e2eg-metric]');
+    const e2eg = ev.target.closest('[data-e2eg-tier], [data-e2eg-suite], [data-e2eg-status], [data-e2eg-case], [data-e2eg-metric], [data-e2eg-range]');
     if (e2eg) {
       const d = e2eg.dataset;
       if (d.e2egTier != null) { STATE.e2eGateView.tier = d.e2egTier; STATE.e2eGateView.suite = 'ALL'; STATE.e2eGateView.caseRaw = ''; }
@@ -3233,6 +3422,7 @@
       else if (d.e2egStatus != null) STATE.e2eGateView.status = d.e2egStatus;
       else if (d.e2egCase != null) STATE.e2eGateView.caseRaw = d.e2egCase;
       else if (d.e2egMetric != null) STATE.e2eGateView.metric = d.e2egMetric;
+      else if (d.e2egRange != null) STATE.e2eGateView.range = Number(d.e2egRange) === 14 ? 14 : 7;
       renderE2EHistory();
       return;
     }
