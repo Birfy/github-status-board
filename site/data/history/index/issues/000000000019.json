@@ -1,0 +1,1 @@
+{"1902":{"assignees":[],"author":"nanzhaogang","closed_at":null,"created_at":"2026-12-05T04:46:28Z","labels":[{"color":"FBCA04","name":"bug"}],"number":1902,"state":"open","title":"[Bug]: native executor 同样在 run 启动时快照模型 token，credits 轮换后长 run 仍会 401 invalid_token","updated_at":"2026-12-05T04:46:28Z","url":"https://github.com/openJiuwen-ai/sciencediscovery/issues/1902"}}
