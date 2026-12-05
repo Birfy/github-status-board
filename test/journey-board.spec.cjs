@@ -23,7 +23,7 @@ test('all existing pages render; only static requests and no promotional copy', 
   await expect(page.locator('#global-banner')).toContainText('超过 36 小时未更新');
   await expect(page.locator('body')).not.toContainText('把进展与风险放在同一页');
   await page.screenshot({path:shot('overview-desktop'),fullPage:true});
-  await expect(page.locator('.topbar #tabs a')).toHaveCount(7);
+  await expect(page.locator('.topbar #tabs a')).toHaveCount(8);
   await expect(page.locator('.topbar #tabs')).not.toContainText('构建报告');
   await expect(page.locator('.topbar #tabs')).not.toContainText('历史数据');
   await expect(page.locator('body > footer')).toHaveCount(0);
@@ -32,7 +32,7 @@ test('all existing pages render; only static requests and no promotional copy', 
   const tabsBox=await page.locator('#tabs').boundingBox(), timeBox=await page.locator('#meta').boundingBox();
   expect(timeBox.x).toBeGreaterThan(tabsBox.x+tabsBox.width);
   expect(timeBox.y).toBeLessThan(tabsBox.y+tabsBox.height);
-  for (const id of ['issues','prs','ci','tests','coverage','sync']) {
+  for (const id of ['issues','prs','ci','tests','perf','coverage','sync']) {
     await page.locator(`[data-tab="${id}"]`).click();
     await expect(page.locator(`#tab-${id}`)).toBeVisible();
     await expect(page.locator(`#tab-${id}`)).not.toContainText('渲染出错');
@@ -467,8 +467,7 @@ test('CI trends, failed job steps, test distribution and coverage',async({page})
   expect(await today.first().evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBeTruthy();
   await page.setViewportSize({width:1440,height:1000});
   await page.locator('[data-tab="tests"]').click();
-  await expect(page.locator('#tab-tests')).toContainText('按包 / 目录分布');
-  await expect(page.locator('#tab-tests')).toContainText('services/core');
+  await expect(page.locator('#tab-tests')).toContainText('Nightly 门禁全景看板');
   await expect(page.locator('#tab-tests')).not.toContainText('200.0%');
   await expect(page.locator('#tab-tests')).not.toContainText('undefined');
   await page.screenshot({path:shot('tests-desktop'),fullPage:true});
@@ -539,167 +538,42 @@ test('CI trends, failed job steps, test distribution and coverage',async({page})
 
 });
 
-test('tagged dimensions, profile combinations and never-covered cases', async ({ page }) => {
+test('Nightly panoramic wall shows 7/14-day timeline, tile sparkbars, and inspector metrics', async ({ page }) => {
   await page.goto('/github-status-board/#tests');
-  const tab = page.locator('#tab-tests');
-  await expect(tab).toContainText('标签化测试');
-  await expect(tab).toContainText('349 个用例 · 8 个标签维度 · 10 种标签组合');
-  await expect(tab.locator('.tile', { hasText: '从未覆盖' })).toContainText('25');
-  await expect(tab.locator('.tile', { hasText: 'PR 选中' })).toContainText('324');
-  await expect(tab.locator('.tile', { hasText: 'Release 选中' })).toContainText('暂无运行');
-  const rulesText = tab.locator('.rule-list');
-  await expect(rulesText).toContainText('PR：category ∈ {ut, st, e2e} 且 os = linux 且 arch = amd64');
-  await expect(rulesText).toContainText('Daily：与 PR 规则相同');
-  await expect(rulesText).toContainText('Release：暂无运行，无法读取组合');
-  const matrix = tab.locator('.tag-matrix');
-  await expect(matrix.locator('.dim-row')).toHaveCount(8);
-  await expect(matrix.locator('.dim-row').first()).toContainText('category 单选 · 词表 3 个 · 使用 3 个');
-  const takes = (tag) => matrix.locator(`tr[data-tag="${tag}"] .take`);
-  await expect(takes('status:reviewed').first()).toHaveText('✓');
-  await expect(takes('os:macos').first()).toHaveText('✗');
-  await expect(takes('sandbox:seatbelt').first()).toHaveText('不限');
-  await expect(takes('os:macos')).toHaveCount(2); // Release has no run, so its column stays empty
-  await expect(matrix.locator('tr[data-tag="os:windows"]')).toHaveClass(/unused/);
-  await expect(matrix.locator('tr[data-tag="status:external"]')).toContainText('未覆盖 12');
-  await matrix.locator('tr[data-tag="status:external"] .tag-bar').hover();
-  await expect(page.locator('#tooltip')).toContainText('从未覆盖 12');
-  const uncovered = tab.locator('.card', { hasText: '从未覆盖的用例' });
-  await expect(uncovered.locator('.bars')).toContainText('status=external');
-  await expect(uncovered.locator('.bars')).toContainText('os=macos；arch=arm64');
-  await uncovered.locator('summary').click();
-  await expect(uncovered).toContainText('services/paper/tests/test_external.py::case 1');
-  const combos = tab.locator('.card', { hasText: '标签组合' }).locator('tbody tr');
-  await expect(combos).toHaveCount(10);
-  await expect(combos.first()).toContainText('280');
-  await page.mouse.move(0, 0);
-  await tab.locator('.card:has(.tag-matrix)').screenshot({ path: shot('tagged-matrix-desktop') });
-  await tab.locator('.grid.wide:has(.tag-chip)').screenshot({ path: shot('tagged-uncovered-desktop') });
+  const wall = page.locator('#legacy-real-e2e .ngw-board');
+  await expect(wall).toBeVisible();
+  await expect(wall.locator('.ngw-group')).toHaveCount(4);
+  await expect(wall.locator('.ngw-tile[data-ngw-tile^="case:"]')).toHaveCount(9);
+
+  // Switch between 7-day and 14-day windows.
+  await wall.locator('[data-ngw-range="7"]').click();
+  await expect(wall.locator('.ngw-day')).toHaveCount(7);
+  await wall.locator('[data-ngw-range="14"]').click();
+  await expect(wall.locator('.ngw-day')).toHaveCount(13);
+
+  // Inspect DRB-59 (failed on latest day) and switch single-metric trend tabs.
+  await wall.locator('[data-ngw-tile="case:DRB-59"]').click();
+  const insp = wall.locator('.ngw-inspector');
+  await expect(insp).toContainText('DRB-59');
+  await expect(insp).toContainText('交付失败');
+  await expect(insp.locator('.ngw-hist-item')).toHaveCount(13);
+  await expect(insp.locator('.e2eg-metric-btn')).toHaveText(['RACE', 'Citation accuracy', 'Verification coverage', '运行耗时']);
+  await insp.locator('.e2eg-metric-btn', { hasText: 'Citation accuracy' }).click();
+  await expect(insp.locator('.e2eg-metric-btn.on')).toHaveText('Citation accuracy');
+  await expect(insp.locator('.score-chart')).toHaveCount(1);
+
+  // Inspect PUCT-COMPRESS missing score cross and dashed bridge.
+  await wall.locator('[data-ngw-tile="case:PUCT-COMPRESS"]').click();
+  await expect(insp.locator('.e2eg-metric-btn')).toHaveCount(3);
+  await insp.locator('.e2eg-metric-btn').nth(1).click();
+  await expect(insp.locator('.score-chart .score-x')).toHaveCount(1);
+  await expect(insp.locator('.score-chart .score-line.gap')).toHaveCount(1);
+
   await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
-  const wrap = matrix.locator('xpath=..');
-  expect(await wrap.evaluate((el) => el.scrollWidth >= el.clientWidth)).toBeTruthy();
-  await tab.locator('.card:has(.tag-matrix)').screenshot({ path: shot('tagged-matrix-narrow') });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy();
 });
 
-test('Real E2E cases show run marks and score curves inline like the E2E run records', async ({ page }) => {
-  await page.goto('/github-status-board/#tests');
-  const tab = page.locator('#tab-tests');
-  // Same layout as the mocked run records: category → case → one mark per run; no dialog to open.
-  const families = tab.locator('[data-real-family]');
-  await expect(families).toHaveCount(4);
-  await expect(families.locator('.e2e-category-toggle')).toHaveText([/DeepResearchBench\s*5 个用例/, /BiomniBench\s*2 个用例/, /Research Team\s*1 个用例/, /PUCT Compression\s*1 个用例/]);
-  await expect(tab.locator('[data-real-item]')).toHaveCount(9);
-  await expect(page.locator('#score-trend-dialog')).toHaveCount(0);
-  await expect(tab.locator('[data-score-case]')).toHaveCount(0);
-  const realCase = (name) => tab.locator(`[data-real-item="${name}"]`);
-
-  const drb = realCase('DRB-59');
-  await expect(drb.locator('.e2e-case-head')).toContainText('12 次执行');
-  await expect(drb.locator('.e2e-case-head .badge')).toHaveText('失败');
-  await expect(drb.locator('.e2e-case-file')).toHaveText('test/deepresearchbench-swarm.spec.ts');
-  await expect(drb.locator('.e2e-history-point')).toHaveCount(12);
-  await expect(drb.locator('.e2e-history-point.passed .e2e-status-mark')).toHaveText(Array(11).fill('✓'));
-  await expect(drb.locator('.e2e-history-point.failed .e2e-status-mark')).toHaveText(['×']);
-  // Marks run oldest → newest; each links to its run and names date, result, scores and time.
-  const last = drb.locator('.e2e-history-point').last().locator('a');
-  await expect(last).toHaveAttribute('href', /\/actions\/runs\/\d+\/artifacts\/210$/);
-  await expect(last).toHaveAttribute('aria-label', /交付失败 · .*RACE 0\.\d{4}（沿用上次实测）.*耗时/);
-  await last.hover();
-  await expect(page.locator('#tooltip')).toContainText('交付失败');
-
-  // Every metric plus the run time is a curve under the case, with its latest value.
-  const trends = drb.locator('.real-trend');
-  await expect(trends.locator('figcaption > span:first-child')).toHaveText(['RACE', 'Citation accuracy', 'Verification coverage', '运行耗时']);
-  await expect(trends.first().locator('figcaption')).toContainText('（沿用上次实测）');
-  await expect(trends.first().locator('.score-dot')).toHaveCount(11);
-  await expect(trends.first().locator('.score-x')).toHaveCount(1);
-  await expect(trends.first().locator('.score-line.carried')).toHaveCount(1);
-  await expect(trends.first().locator('.score-x title')).toContainText('交付失败，沿用上次实测');
-  const carried = await trends.first().evaluate((figure) => {
-    const measured = [...figure.querySelectorAll('.score-dot')].at(-1);
-    const { e: x, f: y } = figure.querySelector('.score-x').transform.baseVal.consolidate().matrix;
-    const line = figure.querySelector('.score-line.carried');
-    const start = line.getPointAtLength(0), end = line.getPointAtLength(line.getTotalLength());
-    return { previous: { x: Number(measured.getAttribute('cx')), y: Number(measured.getAttribute('cy')) },
-      cross: { x, y }, start: { x: start.x, y: start.y }, end: { x: end.x, y: end.y }, dash: getComputedStyle(line).strokeDasharray };
-  });
-  expect(carried.cross.y).toBeCloseTo(carried.previous.y, 1);
-  expect(carried.cross.x).toBeGreaterThan(carried.previous.x);
-  expect(carried.start.x).toBeCloseTo(carried.previous.x, 1);
-  expect(carried.start.y).toBeCloseTo(carried.previous.y, 1);
-  expect(carried.end.x).toBeCloseTo(carried.cross.x, 1);
-  expect(carried.end.y).toBeCloseTo(carried.cross.y, 1);
-  expect(carried.dash).not.toBe('none');
-  await expect(trends.last().locator('.score-dot')).toHaveCount(12);
-  await expect(trends.last().locator('.score-x')).toHaveCount(0);
-
-  // Score curves start at the first measurement; the earlier failure remains on the status axis.
-  const team = realCase('TC-E2E-01');
-  await expect(team.locator('.e2e-history-point').first()).toHaveClass(/failed/);
-  const teamScore = team.locator('.real-trend').first();
-  await expect(teamScore.locator('.score-dot')).toHaveCount(11);
-  await expect(teamScore.locator('.score-x')).toHaveCount(0);
-  await expect(teamScore.locator('.score-line')).toHaveCount(10);
-  await expect(teamScore.locator('.score-dot').first().locator('title')).toContainText('run 806');
-  await expect(teamScore.locator('title').filter({ hasText: 'run 804' })).toHaveCount(0);
-  await expect(team.locator('.real-trend').last().locator('.score-dot')).toHaveCount(12);
-  // Later missing scores use a cross at the last measured height and a dashed bridge, never zero.
-  const puct = realCase('PUCT-COMPRESS');
-  await expect(puct.locator('.real-trend')).toHaveCount(3);
-  const missingScore = puct.locator('.real-trend').nth(1);
-  await expect(missingScore.locator('.score-dot')).toHaveCount(11);
-  await expect(missingScore.locator('.score-x')).toHaveCount(1);
-  await expect(missingScore.locator('.score-line')).toHaveCount(10);
-  await expect(missingScore.locator('.score-line.gap')).toHaveCount(1);
-  const gap = await missingScore.evaluate((figure) => {
-    const { e: x, f: y } = figure.querySelector('.score-x').transform.baseVal.consolidate().matrix;
-    const measured = [...figure.querySelectorAll('.score-dot')].map((dot) => [Number(dot.getAttribute('cx')), Number(dot.getAttribute('cy'))]);
-    const previous = measured.findLast((point) => point[0] < x), next = measured.find((point) => point[0] > x);
-    const line = figure.querySelector('.score-line.gap');
-    return { x, y, previous, next, path: line.getAttribute('d').match(/-?\d+(?:\.\d+)?/g).map(Number), dash: getComputedStyle(line).strokeDasharray };
-  });
-  expect(gap.y).toBeCloseTo(gap.previous[1], 1);
-  const expectedGap = [...gap.previous, gap.x, gap.previous[1], ...gap.next];
-  expect(gap.path).toHaveLength(expectedGap.length);
-  expectedGap.forEach((value, index) => expect(gap.path[index]).toBeCloseTo(value, 1));
-  expect(gap.dash).not.toBe('none');
-  await missingScore.locator('.score-x').hover();
-  await expect(page.locator('#tooltip')).toContainText('评分缺失');
-  await expect(page.locator('#tooltip')).toContainText('不是本次测量值');
-
-  // Scores stay inside each chart's own scale.
-  const rubric = realCase('BiomniBench-da-14-1').locator('.real-trend').first().locator('svg');
-  const plotted = await rubric.evaluate((svg) => ({
-    height: svg.viewBox.baseVal.height,
-    dots: [...svg.querySelectorAll('circle')].map((dot) => ({ y: Number(dot.getAttribute('cy')), score: Number(dot.querySelector('title').textContent.match(/Rubric ([\d.]+)/)[1]) })),
-  }));
-  expect(plotted.dots).toHaveLength(12);
-  expect(plotted.dots.every((dot) => dot.score >= 0 && dot.score <= 100 && dot.y >= 0 && dot.y <= plotted.height)).toBeTruthy();
-
-  // Families collapse like run-record categories, and stay collapsed when the page refreshes its data.
-  const biomni = families.nth(1).locator('.e2e-category-toggle');
-  await biomni.click();
-  await expect(biomni).toHaveAttribute('aria-expanded', 'false');
-  await expect(realCase('BiomniBench-da-13-3')).toBeHidden();
-  await page.locator('#refresh-btn').click();
-  await expect(page.locator('#refresh-btn')).toBeEnabled();
-  await expect(families.nth(1).locator('.e2e-category-toggle')).toHaveAttribute('aria-expanded', 'false');
-  await families.nth(1).locator('.e2e-category-toggle').click();
-  await expect(realCase('BiomniBench-da-13-3')).toBeVisible();
-
-  await page.mouse.move(0, 0);
-  await drb.screenshot({ path: shot('real-e2e-case-desktop') });
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
-  await expectTimelineFits(page, drb.locator('.e2e-timeline'));
-  expect(await drb.locator('.real-trend svg').evaluateAll((charts) => charts.every((svg) => {
-    const box = svg.getBoundingClientRect();
-    return box.width > 200 && box.right <= innerWidth;
-  }))).toBeTruthy();
-  await drb.screenshot({ path: shot('real-e2e-case-narrow') });
-});
-
-test('Real E2E history remains visible when the latest report falls outside the current run window', async ({ page }) => {
+test('Nightly panoramic wall keeps history when latest report falls outside current run window', async ({ page }) => {
   await page.route('**/data/snapshot.json*', async (route) => {
     const response = await route.fetch();
     const snapshot = await response.json();
@@ -709,19 +583,19 @@ test('Real E2E history remains visible when the latest report falls outside the 
     await route.fulfill({ response, json: snapshot });
   });
   await page.goto('/github-status-board/#tests');
-  const tab = page.locator('#tab-tests');
-  await expect(tab).toContainText('最新 Real E2E 评分');
-  await expect(tab).toContainText('以下仍显示已保存的逐用例历史');
-  await expect(tab.locator('[data-real-item]')).toHaveCount(9);
-  await expect(tab.locator('[data-real-item="DRB-59"] .score-chart')).toHaveCount(4);
-  await tab.locator('[data-real-item="DRB-59"] .real-case-link').click();
+  const wall = page.locator('#legacy-real-e2e .ngw-board');
+  await expect(wall.locator('.ngw-tile[data-ngw-tile^="case:"]')).toHaveCount(9);
+  await wall.locator('[data-ngw-tile="case:DRB-59"]').click();
+  await wall.locator('.ngw-inspector a', { hasText: '打开旅程报告' }).click();
   await expect(page).toHaveURL(/real-e2e\.html\?line=main&case=DRB-59$/);
   await expect(page.locator('.history-table .real-history-row')).toHaveCount(12);
 });
 
-test('Real E2E case names open branch-specific run details', async ({ page }) => {
+test('Real E2E case names open branch-specific run details from Nightly inspector', async ({ page }) => {
   await page.goto('/github-status-board/#tests');
-  await page.getByRole('link', { name: '查看 DRB-59 的 Real E2E 详情' }).click();
+  const wall = page.locator('#legacy-real-e2e .ngw-board');
+  await wall.locator('[data-ngw-tile="case:DRB-59"]').click();
+  await wall.locator('.ngw-inspector a', { hasText: '打开旅程报告' }).click();
   await expect(page).toHaveURL(/real-e2e\.html\?line=main&case=DRB-59$/);
   await expect(page.getByRole('heading', { name: '旅程报告 · DRB-59', exact: true })).toBeVisible();
   await expect(page.locator('.history-table .real-history-row')).toHaveCount(12);
@@ -740,12 +614,6 @@ test('Real E2E case names open branch-specific run details', async ({ page }) =>
   await page.getByRole('link', { name: '← 返回 E2E 看板' }).click();
   await expect(page.locator('#tab-tests')).toBeVisible();
   await expect(page.locator('#tab-tests .line-switch [data-line="main"]')).toHaveClass(/on/);
-  const caseLink = page.getByRole('link', { name: '查看 DRB-59 的 Real E2E 详情' });
-  await expect.poll(() => caseLink.evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-    return rect.top >= 0 && rect.bottom <= innerHeight;
-  })).toBeTruthy();
-  await expect(page.locator('[data-real-item="DRB-59"] .e2e-history-point')).toHaveCount(12);
 });
 
 const wakeTitle = '后台执行完成后显示运行时提示而不是伪装成用户消息，并且保留项目保存结果和完整的任务执行记录供后续查看';
@@ -768,265 +636,34 @@ async function expectTimelineFits(page, timeline) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
 }
 
-test('E2E run records show categories and case timelines without opening runs', async ({ page }) => {
-  const errors = [], requests = [];
-  page.on('pageerror', e => errors.push(e.message));
-  page.on('request', r => requests.push(r.url()));
-  await page.goto('/github-status-board/#tests');
-  const records = page.locator('#e2e-records'), subject = wakeCase(page);
-  await expect(records.locator('.section-head')).toContainText('2 个类别 · 7 个用例');
-  await expect(records.locator(':scope > .e2e-category')).toHaveCount(2);
-  await expect(records.locator('.e2e-category-toggle')).toHaveText(['mocked-literature 2 个用例', 'mocked-standard 5 个用例']);
-  await expect(records.locator('[data-e2e-run], [data-e2e-record]')).toHaveCount(0);
-  await expect(page.locator('#e2e-dialog, dialog[open]')).toHaveCount(0);
-  await expect(subject).toHaveCount(1);
-  await expect(subject.getByRole('heading', { name: wakeTitle, exact: true })).toBeVisible();
-  // Same title in another file or slice remains a separate case, not another execution.
-  await expect(records.getByRole('heading', { name: wakeTitle, exact: true })).toHaveCount(3);
-  const points = subject.locator('.e2e-history-point');
-  await expect(points).toHaveCount(4);
-  expect(await points.evaluateAll(els => els.map(el => el.dataset.e2eArtifact))).toEqual(['7001','7004','7005','7003']);
-  const descriptions = await points.locator('.e2e-point').evaluateAll(els => els.map(el => el.getAttribute('aria-label')));
-  for (const [i, status, duration, time] of [[0,'失败','9.2s','19:00:00'],[1,'重试通过','640ms','22:00:00'],[2,'跳过','0ms','23:00:00'],[3,'通过','2.3s','00:00:00']]) {
-    expect(descriptions[i]).toContain(status);
-    expect(descriptions[i]).toContain(`耗时 ${duration}`);
-    expect(descriptions[i]).toContain(time);
-  }
-  expect(new Set(await points.locator('.e2e-status-mark').evaluateAll(els => els.map(el => getComputedStyle(el).backgroundColor))).size).toBe(4);
-  // Details are available on both pointer hover and keyboard focus, not inside cards.
-  await points.first().locator('.e2e-point').hover();
-  await expect(page.locator('#tooltip')).toBeVisible();
-  await expect(page.locator('#tooltip')).toHaveText(descriptions[0]);
-  expect(descriptions[0]).toContain('2026/9/19 19:00:00');
-  expect(descriptions[0]).toMatch(/ · .+ 10/);
-  await page.mouse.move(0, 0);
-  await points.nth(2).locator('.e2e-point').focus();
-  await expect(points.nth(2).locator('.e2e-point')).toBeFocused();
-  await expect(page.locator('#tooltip')).toBeVisible();
-  await expect(page.locator('#tooltip')).toHaveText(descriptions[2]);
-  await page.keyboard.press('Tab');
-  await expect(points.last().locator('.e2e-point')).toBeFocused();
-  await expect(page.locator('#tooltip')).toHaveText(descriptions[3]);
-  await expect(points.nth(2).locator('a')).toHaveCount(0); // skipped without an HTML attachment
-  await expect(points.nth(3).locator('a')).toHaveCount(0); // fork's HTML is not hosted
-  await expect(records.locator('a[href*="/index.html"]')).toHaveCount(0);
-  const report = points.first().locator('a');
-  const reportUrl = new URL(await report.getAttribute('href'), page.url());
-  expect(reportUrl.pathname).toBe('/github-status-board/e2e-report.html');
-  expect(reportUrl.searchParams.get('src')).toBe('e2e/7001/mocked-standard/data/40072e79cd3d0cda7a79c6bad7501851b4babf54.html');
-  expect(reportUrl.searchParams.get('line')).toBe('main');
-  const [tab] = await Promise.all([page.waitForEvent('popup'), report.click()]);
-  const detail = tab.frameLocator('#report-frame');
-  await expect(detail.locator('h1')).toHaveText('后台执行完成后显示运行时提示');
-  await expect(detail.locator('img')).toHaveCount(3);
-  await expect.poll(() => detail.locator('img').evaluateAll(imgs => imgs.every(img => img.complete && img.naturalWidth > 0))).toBeTruthy();
-  for (const src of await detail.locator('img').evaluateAll(imgs => imgs.map(img => img.src))) {
-    expect(decodeURI(src)).toContain('/journey-reports/issue-77-wake-notice/');
-    expect((await page.request.get(src)).status()).toBe(200);
-  }
-  await tab.getByRole('link', { name: '返回 E2E 看板' }).click();
-  await expect(tab.locator('#tab-tests .e2e-case').filter({ has: tab.locator('h4', { hasText: '后台执行完成后显示运行时提示' }) }).first()).toBeInViewport();
-  await tab.close();
-  await expect(records.locator('.e2e-case-details, .e2e-attempt, .e2e-error, .e2e-steps')).toHaveCount(0);
-  await expect(records).not.toContainText('步骤与错误摘要');
-  await expect(records).not.toContainText('Error: expect(locator)');
-  await records.getByLabel('按最新结果筛选').selectOption('flaky');
-  await expect(records.locator('.e2e-case')).toHaveCount(1);
-  await expect(records.locator('.e2e-case-title')).toHaveText('恢复会话');
-  await records.getByLabel('按最新结果筛选').selectOption('');
-  await records.getByLabel('搜索用例').fill('journey-other');
-  await expect(records.locator('.e2e-case')).toHaveCount(1);
-  await expect(records.locator('.e2e-history-point')).toHaveCount(1);
-  await records.getByLabel('搜索用例').fill('');
-  await expect(records.locator('.e2e-case')).toHaveCount(7);
-  await records.evaluate(el => scrollTo(0, scrollY + el.getBoundingClientRect().top - 110));
-  await page.screenshot({ path: shot('e2e-case-history-desktop') });
-
-  await subject.evaluate(el => scrollTo(0, scrollY + el.getBoundingClientRect().top - 110));
-  await page.screenshot({ path: shot('e2e-case-timeline-desktop') });
-  await page.setViewportSize({ width: 390, height: 844 });
-  await subject.evaluate(el => scrollTo(0, scrollY + el.getBoundingClientRect().top - 130));
-  const title = subject.locator('.e2e-case-title');
-  await expect(title).toHaveText(wakeTitle);
-  expect(await title.evaluate(el => el.scrollHeight <= el.clientHeight && getComputedStyle(el).whiteSpace === 'normal' && getComputedStyle(el).textOverflow !== 'ellipsis')).toBeTruthy();
-  const timeline = subject.locator('.e2e-timeline');
-  await expectTimelineFits(page, timeline);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
-  const box = await timeline.boundingBox();
-  expect(box.x).toBeGreaterThanOrEqual(0);
-  expect(box.x + box.width).toBeLessThanOrEqual(390);
-  await page.screenshot({ path: shot('e2e-case-history-mobile') });
-  await expect(points.last().locator('.e2e-point')).toBeVisible();
-  // Expired and oversized records never produce a point or a steps request.
-  await expect(records.locator('[data-e2e-artifact="7002"], [data-e2e-artifact="7007"]')).toHaveCount(0);
-  expect(requests.some(url => /data\/e2e\/(7002|7007)\.json/.test(url))).toBeFalsy();
-  expect(errors).toEqual([]);
-});
-
-test('E2E run records remember category collapse and reveal filtered matches', async ({ page }) => {
-  await page.clock.install();
-  await page.goto('/github-status-board/#tests');
-  const records = page.locator('#e2e-records');
-  const standard = records.locator('[data-e2e-slice="mocked-standard"]');
-  const literature = records.locator('[data-e2e-slice="mocked-literature"]');
-  const toggle = standard.getByRole('button', { name: 'mocked-standard 5 个用例' });
-  await expect(records.locator('.e2e-case')).toHaveCount(7);
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await toggle.click();
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await expect(standard.locator('.e2e-case').first()).toBeHidden();
-  await expect(literature.locator('.e2e-case').first()).toBeVisible();
-  // Both manual refresh and the real 60-second poll retain the closed category.
-  await page.locator('#refresh-btn').click();
-  await expect(page.locator('#refresh-btn')).toBeEnabled();
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  const polled = page.waitForResponse(r => r.url().includes('/data/e2e/index.json'));
-  await page.clock.fastForward(60_001);
-  await polled;
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  // Rendering a search result temporarily expands the matching category.
-  await records.getByLabel('搜索用例').fill('journey-first-run');
-  await expect(standard.locator('.e2e-category-toggle')).toHaveAttribute('aria-expanded', 'true');
-  await expect(wakeCase(page)).toBeVisible();
-  await records.getByLabel('搜索用例').fill('');
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await records.getByLabel('按最新结果筛选').selectOption('passed');
-  await expect(standard.locator('.e2e-category-toggle')).toHaveAttribute('aria-expanded', 'true');
-  await expect(wakeCase(page)).toBeVisible();
-  await records.getByLabel('按最新结果筛选').selectOption('');
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await toggle.focus();
-  await page.keyboard.press('Enter');
-  await expect(toggle).toBeFocused();
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-  await expect(wakeCase(page)).toBeVisible();
-  await page.keyboard.press('Space');
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-  await records.evaluate(el => scrollTo(0, scrollY + el.getBoundingClientRect().top - 110));
-  await page.mouse.move(0, 0);
-  await page.screenshot({ path: shot('e2e-categories-collapsed') });
-});
-
-test('E2E run records show every retained point without scrolling on desktop and narrow screens', async ({ page }) => {
-  const { readFileSync } = require('node:fs');
-  const read = file => JSON.parse(readFileSync(resolve(__dirname, '../.e2e/site/github-status-board/data/e2e', file), 'utf8'));
-  const index = read('index.json'), source = index.records.find(r => r.artifact_id === 7001), steps = read('7001.json');
-  const ids = Array.from({length: 20}, (_, i) => 8000 + i);
-  // Expand only the already-published browser fixture, without changing collector limits.
-  index.records = ids.map((id, i) => ({...source, artifact_id: id, run_id: id, steps: `data/e2e/${id}.json`, reports: [],
-    created_at: new Date(Date.UTC(2026, 8, i + 1, 11)).toISOString()})).reverse();
-  await page.route('**/data/snapshot.json*', async route => {
-    const response = await route.fetch(), doc = await response.json();
-    const runs = doc.sections.ci.data.recent_runs;
-    runs.push(...ids.map(id => ({...runs[0], id})));
-    await route.fulfill({response, json: doc});
-  });
-  await page.route('**/data/e2e/index.json*', route => route.fulfill({json: index}));
-  await page.route(/\/data\/e2e\/80\d\d\.json$/, route => {
-    const id = Number(route.request().url().match(/(80\d\d)\.json$/)[1]);
-    const doc = structuredClone(steps), c = doc.slices.find(s => s.slice === 'mocked-standard').cases[0];
-    c.status = ['failed','flaky','skipped','passed'][id % 4];
-    c.duration_ms = id === 8019 ? null : 1234;
-    return route.fulfill({json: doc});
-  });
-  await page.goto('/github-status-board/#tests');
-  const subject = wakeCase(page), timeline = subject.locator('.e2e-timeline'), points = timeline.locator('.e2e-point');
-  await expect(points).toHaveCount(20);
-  expect(await timeline.locator('.e2e-history-point').evaluateAll(els => els.map(el => Number(el.dataset.e2eArtifact)))).toEqual(ids);
-  await expect(points.last()).toHaveAttribute('aria-label', /耗时 —/);
-  await expect(timeline.locator('a')).toHaveCount(0);
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({width, height: width === 390 ? 844 : 1000});
-    await subject.evaluate(el => scrollTo(0, scrollY + el.getBoundingClientRect().top - 110));
-    await expectTimelineFits(page, timeline);
-    const title = subject.locator('.e2e-case-title');
-    expect(await title.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight
-      && getComputedStyle(el).whiteSpace === 'normal' && getComputedStyle(el).textOverflow !== 'ellipsis')).toBeTruthy();
-    if (width === 390) expect(await points.last().evaluate(el => el.offsetTop)).toBeGreaterThan(await points.first().evaluate(el => el.offsetTop));
-    await points.nth(18).focus();
-    await page.keyboard.press('Tab');
-    await expect(points.last()).toBeFocused();
-    await expect(page.locator('#tooltip')).toHaveText(await points.last().getAttribute('aria-label'));
-    await expect(page.locator('#tooltip')).toBeVisible();
-    expect(await page.locator('#tooltip').evaluate(el => {
-      const b = el.getBoundingClientRect(); return b.left >= 0 && b.right <= innerWidth;
-    })).toBeTruthy();
-    await page.screenshot({ path: shot(`e2e-all-points-${width}`) });
-  }
-});
-
-test('E2E run records isolate missing steps and branch histories', async ({ page }) => {
+test('E2E matrix displays mocked slices without duplicating them in E2E records', async ({ page }) => {
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
-  await page.route('**/data/e2e/7004.json', route => route.fulfill({ status: 404, body: 'missing' }));
   await page.goto('/github-status-board/#tests');
-  const records = page.locator('#e2e-records');
-  await expect(wakeCase(page).locator('.e2e-history-point')).toHaveCount(3);
-  await expect(records).toContainText('1 份执行记录暂不可读取');
-  await page.locator('#tab-tests [data-line="release"]').click();
-  await expect(wakeCase(page).locator('.e2e-history-point')).toHaveCount(1);
-  await expect(wakeCase(page).locator('.e2e-history-point')).toHaveAttribute('data-e2e-artifact', '7006');
-  await page.locator('#tab-tests [data-line="legacy"]').click();
-  await expect(records.locator('.e2e-case')).toHaveCount(0);
-  await expect(records).toContainText('暂时没有可展示的用例执行历史');
-  await page.locator('#tab-tests [data-line="main"]').click();
-  await expect(wakeCase(page).locator('.e2e-history-point')).toHaveCount(3);
-  await page.unroute('**/data/e2e/7004.json');
-  await page.locator('#refresh-btn').click();
-  await expect(wakeCase(page).locator('.e2e-history-point')).toHaveCount(4);
-  await expect(records).not.toContainText('暂不可读取');
+  const matrix = page.locator('#ui-e2e-matrix');
+  await expect(matrix).toBeVisible();
+  await expect(matrix).toContainText('mocked-standard');
+  await expect(matrix).toContainText('mocked-literature');
+  await expect(page.locator('#e2e-records .e2e-category')).toHaveCount(0);
+  await expect(page.locator('#e2e-records')).not.toContainText('desktop-evidence-desktop-runs-mocked');
   expect(errors).toEqual([]);
 });
 
-test('E2E run records reject unsafe case paths and unavailable bundles', async ({ page }) => {
-  await page.route('**/data/e2e/7001.json', async route => {
-    const response = await route.fetch(), doc = await response.json();
-    const slice = doc.slices.find(s => s.slice === 'mocked-standard');
-    const original = slice.cases[0];
-    slice.cases = ['../secret.html', '/data/report.html', 'data/../secret.html', 'data/x\\secret.html', 'data/x\u0001.html'].map(html => ({...original, html}));
-    await route.fulfill({response, json: doc});
-  });
-  await page.goto('/github-status-board/#tests');
-  const badPoints = wakeCase(page).locator('[data-e2e-artifact="7001"]');
-  await expect(badPoints).toHaveCount(5);
-  await expect(badPoints.locator('a')).toHaveCount(0);
-  await page.unroute('**/data/e2e/7001.json');
-  await page.route('**/data/e2e/index.json*', async route => {
-    const response = await route.fetch(), doc = await response.json();
-    doc.records.find(r => r.artifact_id === 7001).reports.forEach(rep => { rep.html = null; rep.reason = 'unavailable'; });
-    await route.fulfill({response, json: doc});
-  });
-  await page.reload();
-  await expect(badPoints).toHaveCount(1);
-  await expect(badPoints.locator('a')).toHaveCount(0);
-  await expect(wakeCase(page).locator('[data-e2e-artifact="7004"] a')).toHaveCount(1);
-});
-
-test('E2E run records reuse published JSON and refresh changed versions', async ({ page }) => {
-  let upgraded = false, reads = 0;
-  await page.route('**/data/e2e/index.json*', async route => {
-    const response = await route.fetch(), doc = await response.json();
-    doc.records.find(r => r.artifact_id === 7001).version = upgraded ? 3 : 2;
-    await route.fulfill({response, json: doc});
-  });
-  await page.route('**/data/e2e/7001.json', async route => {
-    const response = await route.fetch(), doc = await response.json();
-    reads++;
-    if (!upgraded) doc.slices.forEach(s => s.cases.forEach(c => { delete c.html; }));
-    await route.fulfill({response, json: doc});
-  });
-  await page.goto('/github-status-board/#tests');
-  const point = wakeCase(page).locator('[data-e2e-artifact="7001"]');
-  await expect(point).toHaveCount(1);
-  await expect(point.locator('a')).toHaveCount(0);
-  await page.locator('#refresh-btn').click();
-  await expect(page.locator('#refresh-btn')).toBeEnabled();
-  expect(reads).toBe(1);
-  upgraded = true;
-  await page.locator('#refresh-btn').click();
-  // The upgraded record's point opens its HTML report through the report viewer.
-  await expect(point.locator('a')).toHaveAttribute('href', /^\.\/e2e-report\.html\?src=e2e%2F7001%2Fmocked-standard%2Fdata%2F40072e79cd3d0cda7a79c6bad7501851b4babf54\.html&/);
-  expect(reads).toBe(2);
+test('Performance tab renders 6-metric cards, 7/14-day calendar, and same-machine trend chart', async ({ page }) => {
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto('/github-status-board/#perf');
+  const tab = page.locator('#tab-perf');
+  await expect(tab).toBeVisible();
+  await expect(tab.locator('.perf-cards .e2eg-card')).toHaveCount(6);
+  await expect(tab.locator('.ngw-day')).toHaveCount(14);
+  await tab.locator('[data-perf-range="7"]').click();
+  await expect(tab.locator('.ngw-day')).toHaveCount(7);
+  await tab.locator('[data-perf-metric="chat"]').click();
+  await expect(tab.locator('.e2eg-drawer .perf-chart')).toHaveCount(1);
+  await tab.locator('[data-perf-machine="win-x64"]').click();
+  await expect(tab.locator('.e2eg-drawer')).toContainText('win-x64');
+  expect(errors).toEqual([]);
 });
 
 test('CI, tests and coverage switch between main, legacy and release without mixing', async ({ page }) => {
@@ -1076,9 +713,7 @@ test('CI, tests and coverage switch between main, legacy and release without mix
   await page.locator('[data-tab="tests"]').click();
   const tests = page.locator('#tab-tests');
   await expect(switchOf('tests').locator('button.on')).toHaveText('releases/v0.3.0.beta');
-  await expect(tests).toContainText('releases/v0.3.0.beta 最新 CI 冻结的用例目录 · 323 个用例');
-  await expect(tests.locator('.tile', { hasText: 'Daily 选中' })).toHaveCount(0);
-  await expect(tests.locator('.tag-matrix thead th.take-col')).toHaveCount(1);
+  await expect(tests.locator('#e2e-records .e2eg-board')).toBeVisible();
   await page.locator('[data-tab="coverage"]').click();
   // This line's summaries have no per-file totals: the tree stops at its own groups.
   const swarmCov = page.locator('#tab-coverage');
@@ -1107,7 +742,8 @@ test('CI, tests and coverage switch between main, legacy and release without mix
   await switchOf('ci').getByRole('button', { name: 'main' }).click();
   await expect(rows).toHaveCount(5);
   await page.locator('[data-tab="tests"]').click();
-  await expect(page.locator('#tab-tests')).toContainText('349 个用例');
+  await expect(switchOf('tests').locator('button.on')).toHaveText('main');
+  await expect(page.locator('#tab-tests')).toContainText('Nightly 门禁全景看板');
   // The overview stays on main and still surfaces the failing release run.
   await page.locator('[data-tab="overview"]').click();
   await expect(page.locator('#tab-overview .health')).toContainText('releases/v0.3.0.beta 分支最近一次运行失败');
@@ -1117,7 +753,7 @@ test('CI, tests and coverage switch between main, legacy and release without mix
 test('E2E navigation replaces tests and removed tabs have no dangling links', async ({ page }) => {
   await page.goto('/github-status-board/');
   const tabs = page.getByRole('navigation', { name: '看板页面' });
-  await expect(tabs.getByRole('link')).toHaveText(['总览', 'Issue', 'PR', 'CI', 'E2E', 'Coverage', /^GitCode 同步\d*$/]);
+  await expect(tabs.getByRole('link')).toHaveText(['总览', 'Issue', 'PR', 'CI', 'E2E', '性能', 'Coverage', /^GitCode 同步\d*$/]);
   await expect(page.locator('#tab-releases, #tab-ops')).toHaveCount(0);
   await expect(page.locator('a[href="#releases"], a[href="#ops"]')).toHaveCount(0);
   await expect(page.getByRole('link', { name: '在 GitHub 查看全部版本 ↗' })).toHaveAttribute('href', /github\.com\/.+\/releases$/);
@@ -1126,7 +762,7 @@ test('E2E navigation replaces tests and removed tabs have no dangling links', as
     await tabs.getByRole('link', { name: 'E2E', exact: true }).click();
     await expect(page.locator('#tab-tests')).toBeVisible();
     await expect(tabs.getByRole('link', { name: 'E2E', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('#tab-tests')).toContainText('Real E2E');
+    await expect(page.locator('#tab-tests')).toContainText('Nightly 门禁全景看板');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBeTruthy();
     await page.screenshot({ path: shot(`e2e-tabs-${width}`) });
   }
@@ -1369,4 +1005,59 @@ test('release branch entries show window data and hide empty or expired lines af
   await page.locator('#refresh-btn').click();
   await expect(ci.locator('.line-switch')).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test('BiomniBench-DA release score trends', async ({ page }) => {
+  await page.route('**/github-status-board/data/snapshot.json*', async (route) => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    const tests = snapshot.line_sections.release.tests.data;
+    const columns = [
+      { key: 'ordinal', label: '#' },
+      { key: 'case', label: 'case' },
+      { key: 'status', label: 'status' },
+      { key: 'score', label: 'score' },
+      { key: 'memory', label: 'peak memory GB' },
+      { key: 'tokens', label: 'total tokens' },
+      { key: 'calls', label: 'tool calls' },
+      { key: 'duration', label: 'duration min' },
+    ];
+    const rows = (first, second, firstTokens = '10K', secondTokens = '11K') => [
+      { ordinal: '1', case: 'da-10-1', status: 'passed', score: first, memory: '2.1', tokens: firstTokens, calls: '4', duration: '1.2' },
+      { ordinal: '2', case: 'da-10-3', status: 'passed', score: second, memory: '2.4', tokens: secondTokens, calls: '5', duration: '1.4' },
+      { ordinal: '3', case: 'DRB-58', status: 'passed', score: '91', memory: '3.0', tokens: '20K', calls: '8', duration: '2.2' },
+    ];
+    const table = (run, created_at, first, second) => ({
+      artifact: 'release-summary', run_id: run, attempt: 1, branch: 'releases/v0.3.0.beta',
+      sha: 'a'.repeat(40), created_at, url: `https://github.com/ScienceDiscovery/sciencediscovery/actions/runs/${run}/artifacts/1`,
+      run_url: `https://github.com/ScienceDiscovery/sciencediscovery/actions/runs/${run}`,
+      totals: { tests: 3, passed: 3, failed: 0, skipped: 0, flaky: 0 },
+      table: { title: 'case execution', group: { key: 'release', label: 'L5 · release' }, columns, rows: rows(first, second, run === 902 ? '10K' : '8K', run === 902 ? '11K' : '9K') },
+    });
+    tests.summary_tables = [table(902, '2026-09-20T12:00:00Z', '0.84', '0.76')];
+    tests.summary_table_history = [
+      table(902, '2026-09-20T12:00:00Z', '0.84', '0.76'),
+      table(901, '2026-09-19T12:00:00Z', '0.72', 'n/a'),
+    ];
+    await route.fulfill({ response, json: snapshot });
+  });
+  await page.goto('/github-status-board/#tests');
+  await page.locator('#tab-tests [data-line="release"]').click();
+  const board = page.locator('#e2e-records .e2eg-board');
+  await expect(board.locator('.e2eg-row')).toHaveCount(3);
+  await board.locator('.e2eg-row', { hasText: 'da-10-1' }).first().click();
+  const drawer = board.locator('.e2eg-drawer');
+  await expect(drawer).toContainText('da-10-1');
+  await drawer.locator('[data-e2eg-metric="score"]').click();
+  await expect(drawer.locator('.stabs-chart circle')).toHaveCount(2);
+  await drawer.locator('[data-e2eg-metric="tokens"]').click();
+  await expect(drawer.locator('.stabs-chart circle')).toHaveCount(2);
+  await expect(drawer.locator('.stabs-chart circle title').nth(0)).toContainText('8K');
+  await expect(drawer.locator('.stabs-chart circle title').nth(1)).toContainText('10K');
+  await board.locator('.e2eg-row', { hasText: 'da-10-3' }).first().click();
+  await drawer.locator('[data-e2eg-metric="score"]').click();
+  await expect(drawer.locator('.stabs-chart circle')).toHaveCount(1);
+  await drawer.locator('[data-e2eg-metric="tokens"]').click();
+  await expect(drawer.locator('.stabs-chart circle')).toHaveCount(2);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });

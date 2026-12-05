@@ -52,7 +52,7 @@
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
   const loadCovSort = () => { try { return localStorage.getItem(COV_SORT_KEY) === 'lines' ? 'lines' : 'name'; } catch (e) { return 'name'; } };
-  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), pollTimer: null };
+  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), e2eGateView: { tier: '', suite: 'ALL', status: '', q: '', caseRaw: '', metric: 'score' }, nightlyView: { range: 14, day: '', tileId: '', metric: '' }, nightlyRunJobs: {}, nightlyRunLoading: new Set(), perfView: { machine: '', gate: 'all', range: 14, day: '', metric: 'chat', comp: '', demo: true }, summaryView: { tab: '', case: '', metric: 'score', status: '', q: '' }, uiE2eView: { branches: [], range: 14, runId: '', filter: 'all', category: '', q: '' }, pollTimer: null };
   const returnParams = new URLSearchParams(location.search);
   const returnFocus = { line: returnParams.get('returnLine'), caseName: returnParams.get('returnCase'), pending: !!returnParams.get('returnCase'),
     e2eKey: returnParams.get('returnE2E'), e2ePending: !!returnParams.get('returnE2E') };
@@ -981,33 +981,319 @@
       <ol class="e2e-timeline" aria-label="${esc(item.name)}的执行历史">${marks}</ol>
       <div class="real-trends">${trends}</div></article>`;
   }
+  // --- Nightly 门禁全景健康墙（方案 6+：7/14天时光轴 + 健康色块墙 + 底部智能检查器）---
+  function nightlyJobBucket(name) {
+    const raw = String(name || '');
+    const low = raw.toLowerCase();
+    if (/l4\/l5 real e2e|real e2e|account for real|freeze real|select ci policy|stamp the build|check for a successful|freeze mocked/.test(low)) return null;
+    if (/\bl1\b|static check/.test(low)) return { group: '基础门禁', short: 'L1' };
+    if (/\but\b/.test(low)) return { group: '基础门禁', short: 'UT' };
+    if (/\bst\b/.test(low) && !/desktop|ui-st/.test(low)) return { group: '基础门禁', short: 'ST' };
+    if (/coverage/.test(low)) return { group: '基础门禁', short: 'COV' };
+    if (/desktop.*mocked|ui-st/.test(low)) return { group: 'L2 Mocked', short: 'Desk' };
+    if (/standard-journeys/.test(low)) return { group: 'L2 Mocked', short: 'Jrn' };
+    if (/standard-config/.test(low)) return { group: 'L2 Mocked', short: 'Cfg' };
+    if (/literature/.test(low)) return { group: 'L2 Mocked', short: 'Lit' };
+    if (/mocked.*research/.test(low)) return { group: 'L2 Mocked', short: 'Res' };
+    if (/governed/.test(low)) return { group: 'L2 Mocked', short: 'Gov' };
+    if (/x86_64/.test(low)) return { group: '多端产物', short: 'x64' };
+    if (/aarch64/.test(low)) return { group: '多端产物', short: 'arm64' };
+    if (/docker/.test(low)) return { group: '多端产物', short: 'Docker' };
+    if (/macos/.test(low)) return { group: '多端产物', short: 'macOS' };
+    if (/windows/.test(low)) return { group: '多端产物', short: 'Win' };
+    if (/merge-gate|report the outcome/.test(low)) return { group: '多端产物', short: /merge-gate/.test(low) ? 'Gate' : 'Report' };
+    return null;
+  }
+  function loadNightlyRunJobs(runId, attempt = 1) {
+    if (!runId || !/^\d+$/.test(String(runId))) return;
+    const key = `${runId}-${attempt || 1}`;
+    if (STATE.nightlyRunJobs[key] !== undefined || STATE.nightlyRunLoading.has(key)) return;
+    STATE.nightlyRunLoading.add(key);
+    const shard = String(Math.floor(Number(runId) / 1e6)).padStart(12, '0');
+    fetchJson(`./data/history/records/runs/${shard}.json`).then((doc) => {
+      const rec = doc?.[key] || Object.entries(doc || {}).find(([k]) => k.startsWith(`${runId}-`))?.[1] || null;
+      STATE.nightlyRunJobs[key] = Array.isArray(rec?.jobs) ? rec.jobs : [];
+    }).catch(() => {
+      STATE.nightlyRunJobs[key] = [];
+    }).finally(() => {
+      STATE.nightlyRunLoading.delete(key);
+      rerenderNightlyWall();
+    });
+  }
+  function rerenderNightlyWall() {
+    const box = document.getElementById('legacy-real-e2e');
+    if (!box || !STATE.snap) return;
+    const d = lineSection(STATE.snap, 'tests')?.data;
+    if (!d) return;
+    box.innerHTML = realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report);
+  }
   function realScoresSection(executed, history = {}, scoreRuns = [], mockPreview = false, localArtifactPreview = false, scoreReport = null) {
-    const report = scoreReport || executed.find((entry) => entry.artifact.startsWith('real-e2e-results') && entry.scores?.length);
+    const report = scoreReport || (executed || []).find((entry) => entry.artifact?.startsWith('real-e2e-results') && entry.scores?.length);
     const groups = realCaseGroups(report, history);
-    let html = sectionHead('Real E2E 质量评分', localArtifactPreview ? '本地导入的真实历史产物；逐用例结果请以来源运行和日期为准' : mockPreview ? '本地模拟评分与耗时，仅用于预览；不代表 CI 实测结果' : '质量分数仅作观察，不设置通过门槛；交付结果单独显示');
-    if (scoreRuns.length) html += `<div class="card score-run-summary"><b>${localArtifactPreview ? '最近两次主仓 Nightly（下方展示本地导入的历史报告）' : '最近两天的 Nightly'}</b><div class="muted">按北京时间，同一天优先使用手动或触发式运行。</div>${scoreRuns.slice(0, 2).map((run) => `<div class="score-run-row"><span class="${run.conclusion === 'success' ? 'good' : run.conclusion === 'cancelled' ? 'muted' : 'bad'}">${run.conclusion === 'success' ? '✓' : run.conclusion === 'cancelled' ? '−' : '×'}</span> ${esc(scoreDay(run.created_at))} · ${run.event === 'workflow_dispatch' ? (run.branch === 'main' ? '手动' : '触发式') : '定时'} · ${link(run.url, `run ${esc(run.run_id)}`)} · 整次运行${run.conclusion === 'success' ? '成功' : run.conclusion === 'cancelled' ? '取消' : '失败'} · 耗时 ${dur(run.duration_s)} · 产物${run.artifact_status === 'available' ? '已读取' : run.artifact_status === 'unreadable' ? '解析失败' : '缺失'}</div>`).join('')}<div class="muted">产物未读到时，逐用例分数和耗时未知；整次失败不代表每个用例失败。</div></div>`;
-    if (!report) {
-      html += `<div class="banner warn"><span class="icon">▲</span><div><div class="title">尚未读取到最新 Real E2E 评分</div><div>${groups.length ? '以下仍显示已保存的逐用例历史；最新运行的分数和耗时暂不可用。' : '需要可解析的 <code>real-e2e-results</code> 产物，才能显示逐用例分数、失败标记和耗时。'}</div></div></div>`;
-      if (!groups.length) return html;
-    } else {
-      const scores = report.scores;
-      const passed = scores.filter((row) => row.delivery === 'passed').length;
-      const scored = scores.filter((row) => row.metrics.some((metric) => metric.value != null)).length;
-      html += `<div class="muted" style="margin:-4px 0 8px">${mockPreview ? `本地模拟运行 · ${date(report.created_at)}` : `最近一次可读取的逐用例报告：${link(report.url, `run ${esc(report.run_id)}`)} · <code>${esc(report.branch)}</code> · ${date(report.created_at)}`} · 此处保留各评分器的原始量纲。</div>`;
-      html += tiles([
-        { label: 'Real E2E 用例', value: n(scores.length), sub: `${new Set(scores.map((row) => row.family)).size} 类评分` },
-        { label: '交付通过', value: `${n(passed)}<small>/ ${n(scores.length)}</small>`, sub: '仅表示测试流程与最终交付成功', tone: passed === scores.length ? 'good' : 'warn' },
-        { label: '有质量分数', value: `${n(scored)}<small>/ ${n(scores.length)}</small>`, sub: '未评分或 Judge 错误会明确显示', tone: scored === scores.length ? 'good' : 'warn' },
-        { label: '质量门槛', value: '无', sub: '不根据分数改变 CI 结论' },
-      ]);
+    const view = STATE.nightlyView;
+    const range = view.range === 7 ? 7 : 14;
+
+    // Collect daily Nightly runs from scoreRuns + CI daily lane
+    const runByDay = new Map();
+    const ciDaily = (lineSection(STATE.snap, 'ci')?.data?.lanes?.lanes || []).find((l) => l.key === 'daily');
+    for (const dayRuns of ciDaily?.days || []) {
+      for (const r of dayRuns || []) {
+        const dy = scoreDay(r.created_at);
+        if (!dy) continue;
+        const prev = runByDay.get(dy);
+        if (!prev || (Date.parse(r.created_at) || 0) >= (Date.parse(prev.created_at) || 0)) {
+          runByDay.set(dy, { run_id: r.id, attempt: r.attempt || 1, created_at: r.created_at, conclusion: r.conclusion, duration_s: r.duration_s, event: r.event, branch: r.branch, url: r.url, artifact_status: '' });
+        }
+      }
     }
-    html += `<div class="e2e-legend" aria-label="Real E2E 状态图例">${['passed', 'failed', 'unknown'].map((state) => `<span><span class="e2e-status-mark ${state}" aria-hidden="true">${REAL_MARK[state]}</span>${REAL_STATUS[state]}</span>`).join('')}<span class="muted">曲线：圆点为实测；首次实测后的红色 × 表示该项数据缺失或用例交付失败，悬停可看原因。缺失数据的 × 与上次有分数的运行平齐，虚线经过缺失运行连接到下次实测；交付失败时沿用上次实测分数（没有历史时按 0）。每个用例最多保留最近 30 个运行日，每天取一次运行。</span></div>`;
-    html += groups.map((group) => {
-      // Collapse state shares the run-record set; the prefix keeps family names apart from shard names.
-      const key = `real:${group.family}`, open = !STATE.e2eCollapsed.has(key), id = `real-e2e-category-${encodeURIComponent(group.family)}`;
-      return `<section class="card e2e-category" data-real-family="${esc(group.family)}"><h3><button type="button" class="e2e-category-toggle" data-e2e-category="${esc(key)}" aria-expanded="${open}" aria-controls="${esc(id)}"><span class="e2e-category-chevron" aria-hidden="true"></span><span>${esc(REAL_FAMILY_NAME[group.family] || (group.family === 'other' ? '其他' : group.family))}</span> <span class="sub">${n(group.items.length)} 个用例</span></button></h3><div id="${esc(id)}"${open ? '' : ' hidden'}>${group.items.map(realCaseItem).join('')}</div></section>`;
+    for (const r of scoreRuns || []) {
+      const dy = scoreDay(r.created_at);
+      if (!dy) continue;
+      const prev = runByDay.get(dy);
+      if (!prev || r.artifact_status === 'available' || (Date.parse(r.created_at) || 0) >= (Date.parse(prev.created_at) || 0)) {
+        runByDay.set(dy, { ...prev, ...r, run_id: r.run_id || prev?.run_id });
+      }
+    }
+
+    // Build all Real E2E case items indexed by Beijing day
+    const realCases = [];
+    const daySet = new Set(runByDay.keys());
+    for (const g of groups) {
+      const familyLabel = REAL_FAMILY_NAME[g.family] || (g.family === 'other' ? '其他 Real E2E' : g.family);
+      for (const item of g.items) {
+        const byDay = new Map();
+        for (const pt of item.points) {
+          const dy = scoreDay(pt.created_at);
+          if (!dy) continue;
+          daySet.add(dy);
+          byDay.set(dy, pt);
+        }
+        realCases.push({ id: `case:${item.name}`, short: item.name, name: item.name, group: familyLabel, family: g.family, spec: item.spec, points: item.points, byDay });
+      }
+    }
+
+    let html = sectionHead('Nightly 门禁全景看板', localArtifactPreview ? '本地导入的真实历史产物 · 点击日期回看快照，点击色块查看详情与趋势' : mockPreview ? '本地模拟评分与耗时（预览模式）' : '全景健康墙 + 7/14 天历史回溯 + 底部检查器（点击色块看根因与趋势）');
+    const allDays = [...daySet].sort();
+    if (!allDays.length && !realCases.length) {
+      return html + `<div class="banner warn"><span class="icon">▲</span><div><div class="title">尚未读取到 Nightly / Real E2E 记录</div><div>需要可解析的 <code>real-e2e-results</code> 或 Nightly 运行记录。</div></div></div>`;
+    }
+
+    const visibleDays = allDays.slice(-range);
+    if (!visibleDays.includes(view.day)) view.day = visibleDays.at(-1) || '';
+    const activeDay = view.day;
+    const activeRun = runByDay.get(activeDay) || null;
+    if (activeRun?.run_id) loadNightlyRunJobs(activeRun.run_id, activeRun.attempt || 1);
+
+    const caseDayStatus = (c, dy) => {
+      const pt = c.byDay.get(dy);
+      if (!pt) return 'empty';
+      if (pt.delivery === 'failed') return 'bad';
+      if (['error', 'failed'].includes(pt.quality_status)) return 'warn';
+      if (pt.delivery === 'passed') return 'good';
+      return 'empty';
+    };
+
+    // Overall day status for top calendar strip
+    const dayStatus = (dy) => {
+      const r = runByDay.get(dy);
+      const anyBad = realCases.some((c) => caseDayStatus(c, dy) === 'bad');
+      const anyWarn = realCases.some((c) => caseDayStatus(c, dy) === 'warn');
+      if (anyBad || (r && ['failure', 'timed_out'].includes(r.conclusion))) return 'bad';
+      if (anyWarn || (r && r.conclusion === 'cancelled')) return 'warn';
+      if (r?.conclusion === 'success' || realCases.some((c) => caseDayStatus(c, dy) === 'good')) return 'good';
+      return 'empty';
+    };
+
+    // Build pipeline job tiles for the selected day (if loaded)
+    const jobKey = activeRun?.run_id ? `${activeRun.run_id}-${activeRun.attempt || 1}` : '';
+    const rawJobs = jobKey ? (STATE.nightlyRunJobs[jobKey] || []) : [];
+    const jobGroups = new Map();
+    const jobTiles = [];
+    for (const j of rawJobs) {
+      const bucket = nightlyJobBucket(j.name);
+      if (!bucket) continue;
+      const st = j.conclusion === 'success' ? 'good' : j.conclusion === 'skipped' ? 'empty' : ['failure', 'timed_out'].includes(j.conclusion) ? 'bad' : 'warn';
+      const failedSteps = (j.steps || []).filter((s) => s.conclusion && !['success', 'skipped'].includes(s.conclusion)).map((s) => s.name);
+      const tile = { id: `job:${j.name}`, short: bucket.short, name: j.name, group: bucket.group, kind: 'job', status: st, job: j, failedSteps };
+      jobTiles.push(tile);
+      if (!jobGroups.has(bucket.group)) jobGroups.set(bucket.group, []);
+      jobGroups.get(bucket.group).push(tile);
+    }
+
+    // Group Real E2E tiles by family
+    const caseGroups = new Map();
+    for (const c of realCases) {
+      if (!caseGroups.has(c.group)) caseGroups.set(c.group, []);
+      caseGroups.get(c.group).push({ ...c, kind: 'case', status: caseDayStatus(c, activeDay) });
+    }
+
+    const allTiles = [...jobTiles, ...[...caseGroups.values()].flat()];
+    if (!allTiles.some((t) => t.id === view.tileId)) {
+      const firstBad = allTiles.find((t) => t.status === 'bad') || allTiles.find((t) => t.status === 'warn') || allTiles.find((t) => t.kind === 'case' && t.status !== 'empty') || allTiles[0];
+      view.tileId = firstBad?.id || '';
+    }
+    const selected = allTiles.find((t) => t.id === view.tileId) || allTiles[0] || null;
+
+    // 1) Top Calendar Bar
+    const dayStripHtml = visibleDays.map((dy) => {
+      const st = dayStatus(dy), on = dy === activeDay;
+      const mk = st === 'bad' ? '✕' : st === 'warn' ? '▲' : st === 'good' ? '✓' : '−';
+      const r = runByDay.get(dy);
+      const desc = `${dy}${r ? ` · Run #${r.run_id} · ${CONCLUSION_NAME[r.conclusion] || r.conclusion || '未知'}${r.duration_s ? ` · ${dur(r.duration_s)}` : ''}` : ''}`;
+      return `<button type="button" class="ngw-day ${st}${on ? ' on' : ''}" data-ngw-day="${esc(dy)}" aria-pressed="${on}"${tip(desc)}><span class="ngw-day-mk">${mk}</span><span class="ngw-day-dt">${esc(dy.slice(5, 10))}</span></button>`;
     }).join('');
-    return html;
+
+    const runMeta = activeRun
+      ? `${activeDay} · ${/^https:\/\//.test(activeRun.url || '') ? link(activeRun.url, `Run #${esc(activeRun.run_id)}`) : `Run #${esc(activeRun.run_id)}`} · <code>${esc(activeRun.branch || '—')}</code>${activeRun.duration_s ? ` · 耗时 ${dur(activeRun.duration_s)}` : ''}`
+      : `${activeDay || '—'} · 来自已保存的 Real E2E 历史`;
+
+    // 2) Panoramic Tile Wall
+    const badCnt = allTiles.filter((t) => t.status === 'bad').length;
+    const warnCnt = allTiles.filter((t) => t.status === 'warn').length;
+    const goodCnt = allTiles.filter((t) => t.status === 'good').length;
+    const wallSummaryBadge = badCnt ? badge(`${n(badCnt)} 失败${warnCnt ? ` · ${n(warnCnt)} 异常` : ''} · ${n(goodCnt)} 通过`, 'bad')
+      : warnCnt ? badge(`${n(warnCnt)} 评分异常 · ${n(goodCnt)} 通过`, 'warn')
+      : goodCnt ? badge(`${n(goodCnt)} / ${n(allTiles.length)} 全部健康`, 'good')
+      : badge('当日暂无实测数据', '');
+
+    const renderGroupBox = (title, list) => {
+      const gBad = list.filter((t) => t.status === 'bad').length;
+      const gWarn = list.filter((t) => t.status === 'warn').length;
+      const gGood = list.filter((t) => t.status === 'good').length;
+      const countCls = gBad ? 'bad-text' : gWarn ? 'ue2e-flaky-text' : 'good-text';
+      const tilesHtml = list.map((t) => {
+        const on = selected && t.id === selected.id;
+        let barHtml = '';
+        if (t.kind === 'case') {
+          const segs = visibleDays.map((dy) => `<i class="ngw-seg ${caseDayStatus(t, dy)}${dy === activeDay ? ' cur' : ''}"></i>`).join('');
+          barHtml = `<span class="ngw-sparkbar" aria-hidden="true">${segs}</span>`;
+        }
+        return `<button type="button" class="ngw-tile ${t.status}${on ? ' on' : ''}" data-ngw-tile="${esc(t.id)}" aria-pressed="${on}" title="${esc(t.name)}"><span class="ngw-tile-lbl">${esc(t.short)}</span>${barHtml}</button>`;
+      }).join('');
+      return `<div class="ngw-group"><div class="ngw-group-head"><span>${esc(title)}</span><strong class="${countCls}">${n(gGood)}/${n(list.length)}</strong></div><div class="ngw-tiles">${tilesHtml}</div></div>`;
+    };
+
+    const wallGroupsHtml = [
+      ...['基础门禁', 'L2 Mocked', '多端产物'].filter((k) => jobGroups.has(k)).map((k) => renderGroupBox(k, jobGroups.get(k))),
+      ...[...caseGroups].map(([k, list]) => renderGroupBox(k, list)),
+    ].join('');
+
+    // 3) Bottom Smart Inspector
+    let inspectorHtml = `<div class="muted">${empty('点击上方任意方块查看详情')}</div>`;
+    if (selected && selected.kind === 'case') {
+      const pt = selected.byDay.get(activeDay) || null;
+      const latestPt = pt || selected.points.at(-1) || null;
+      const st = selected.status;
+      const stBadge = st === 'bad' ? badge('✕ 交付失败', 'bad') : st === 'warn' ? badge('▲ 评分异常', 'warn') : st === 'good' ? badge('✓ 交付通过', 'good') : badge('当日未运行', '');
+      const runDays = visibleDays.filter((dy) => selected.byDay.has(dy));
+      const passDays = runDays.filter((dy) => caseDayStatus(selected, dy) === 'good').length;
+
+      // Diagnosis banner for failure / quality anomaly
+      let diagHtml = '';
+      if (pt && (st === 'bad' || st === 'warn')) {
+        const missing = (pt.metrics || []).filter((m) => m.value == null).map((m) => `${m.label}${m.status ? ` (${m.status})` : ''}`);
+        const msg = st === 'bad'
+          ? `交付失败（run #${pt.run_id}）：用例流程未完成交付${missing.length ? `；缺失指标：${missing.join('、')}` : ''}。`
+          : `交付已通过，但质量评分状态为「${qualityName(pt.quality_status)}」${missing.length ? `；异常/缺失指标：${missing.join('、')}` : ''}。`;
+        diagHtml = `<div class="ngw-diag ${st}"><strong>${esc(activeDay)} 异常诊断：</strong>${esc(msg)}</div>`;
+      }
+
+      // Dated 7/14-day status strip
+      const datedDots = visibleDays.map((dy) => {
+        const dst = caseDayStatus(selected, dy), cur = dy === activeDay;
+        const p = selected.byDay.get(dy);
+        const mk = dst === 'bad' ? '✕' : dst === 'warn' ? '▲' : dst === 'good' ? '✓' : '−';
+        const scoresTxt = (p?.metrics || []).map((m) => `${m.label} ${scoreText(m)}`).join(' · ');
+        const desc = p ? `${dy} · ${REAL_STATUS[realStatus(p.delivery)]} · ${qualityName(p.quality_status)}${scoresTxt ? ` · ${scoresTxt}` : ''} · 耗时 ${msText(p.duration_ms)} · run #${p.run_id}` : `${dy} · 当日无记录`;
+        return `<button type="button" class="ngw-hist-item${cur ? ' on' : ''}" data-ngw-day="${esc(dy)}"${tip(desc)}><span class="ngw-hist-mk ${dst}">${mk}</span><span class="ngw-hist-dt">${esc(dy.slice(5, 10))}</span></button>`;
+      }).join('');
+
+      // Metrics KPIs + Single-metric trend switcher
+      const metricMap = new Map();
+      for (const p of selected.points) for (const m of p.metrics || []) if (!metricMap.has(metricKey(m))) metricMap.set(metricKey(m), { id: `${m.label}||${m.unit}`, key: metricKey(m), label: m.label, unit: m.unit });
+      const realMetrics = [...metricMap.values(), { id: 'duration_ms', key: 'duration_ms', label: '运行耗时', unit: 'duration_ms' }];
+      if (!realMetrics.some((m) => m.id === view.metric)) view.metric = realMetrics[0].id;
+      const activeMetric = realMetrics.find((m) => m.id === view.metric) || realMetrics[0];
+
+      const kpiCards = realMetrics.map((m) => {
+        const isDur = m.unit === 'duration_ms';
+        const found = !isDur && latestPt ? (latestPt.metrics || []).find((x) => metricKey(x) === m.key) : null;
+        const val = isDur ? msText(latestPt?.duration_ms) : found ? `${scoreText(found)}${scoreSource(found)}` : '—';
+        return `<div class="e2eg-kpi"><span>${esc(m.label)}</span><strong>${esc(val)}</strong></div>`;
+      }).join('');
+
+      const chartPts = selected.points.slice(-range);
+      const isDur = activeMetric.unit === 'duration_ms';
+      const activeFound = !isDur && latestPt ? (latestPt.metrics || []).find((x) => metricKey(x) === activeMetric.key) : null;
+      const activeNow = isDur ? msText(latestPt?.duration_ms) : activeFound ? `${scoreText(activeFound)}${scoreSource(activeFound)}` : '—';
+      const trendSvg = realTrendChart(chartPts, activeMetric);
+
+      const runHref = pt?.url || latestPt?.url || activeRun?.url || '';
+      inspectorHtml = `<div class="ngw-insp-head">
+          <div class="ngw-insp-title">
+            <span class="stabs-tag">${esc(selected.group)}</span>${stBadge}
+            <h4>${esc(selected.name)}</h4>
+            <span class="muted">近 ${n(range)} 天通过 ${n(passDays)}/${n(runDays.length)}</span>
+          </div>
+          <div class="e2eg-actions">
+            <a class="btn primary" href="${esc(realCaseHref(selected.name))}">打开旅程报告 (real-e2e.html) ↗</a>
+            ${/^https:\/\//.test(runHref) ? link(runHref, `GitHub Run${pt?.run_id ? ` #${esc(pt.run_id)}` : ''} ↗`, ' class="btn"') : ''}
+          </div>
+        </div>
+        ${selected.spec ? `<div class="e2eg-drawer-sub"><code>${esc(selected.spec)}</code>${latestPt && !pt ? ` · 当前日期无记录，下方指标展示最近一次（${esc(scoreDay(latestPt.created_at) || '—')}）` : ''}</div>` : ''}
+        ${diagHtml}
+        <div class="ngw-hist-wrap">
+          <div class="e2eg-drawer-label"><span>${esc(selected.name)} 近 ${n(visibleDays.length)} 天执行状态（${esc(visibleDays[0]?.slice(5, 10) || '')} ～ ${esc(visibleDays.at(-1)?.slice(5, 10) || '')}）</span><span class="muted">点击日期切快照 · 旧 → 新</span></div>
+          <div class="ngw-hist-strip">${datedDots}</div>
+        </div>
+        <div class="ngw-insp-grid">
+          <div class="e2eg-kpis">${kpiCards}</div>
+          <div class="e2eg-drawer-trend">
+            <div class="e2eg-drawer-trend-head"><span>近 ${n(chartPts.length)} 次实测趋势 · ${pt ? activeDay : '最新'} ${esc(activeNow)}</span></div>
+            <div class="e2eg-metric-tabs" role="group" aria-label="切换质量指标">${realMetrics.map((m) => `<button type="button" class="e2eg-metric-btn${m.id === activeMetric.id ? ' on' : ''}" data-ngw-metric="${esc(m.id)}">${esc(m.label)}</button>`).join('')}</div>
+            ${trendSvg || '<div class="muted real-trend-empty">还没有可画的数值</div>'}
+          </div>
+        </div>`;
+    } else if (selected && selected.kind === 'job') {
+      const j = selected.job;
+      const stBadge = conclusionBadge(j.conclusion);
+      const jobHref = j.url || activeRun?.url || '';
+      const diagHtml = selected.failedSteps.length
+        ? `<div class="ngw-diag bad"><strong>失败步骤：</strong>${esc(selected.failedSteps.join(' → '))}</div>`
+        : selected.status === 'bad' ? `<div class="ngw-diag bad"><strong>Job 失败：</strong>结论为 ${esc(CONCLUSION_NAME[j.conclusion] || j.conclusion)}，请点击右侧按钮查看完整 GitHub Job 日志。</div>` : '';
+      inspectorHtml = `<div class="ngw-insp-head">
+          <div class="ngw-insp-title"><span class="stabs-tag">${esc(selected.group)}</span>${stBadge}<h4>${esc(selected.name)}</h4></div>
+          <div class="e2eg-actions">
+            ${/^https:\/\//.test(jobHref) ? link(jobHref, '查看 GitHub Job 日志 ↗', ' class="btn primary"') : ''}
+            ${/^https:\/\//.test(activeRun?.url || '') && activeRun.url !== jobHref ? link(activeRun.url, `GitHub Run #${esc(activeRun.run_id)} ↗`, ' class="btn"') : ''}
+          </div>
+        </div>
+        ${diagHtml}
+        <div class="ngw-job-kpis">
+          <div class="e2eg-kpi"><span>Job 结论</span><strong>${esc(CONCLUSION_NAME[j.conclusion] || j.conclusion || '—')}</strong></div>
+          <div class="e2eg-kpi"><span>所属阶段</span><strong>${esc(selected.group)}</strong></div>
+          <div class="e2eg-kpi"><span>耗时</span><strong>${j.duration_s != null ? esc(dur(j.duration_s)) : '—'}</strong></div>
+          <div class="e2eg-kpi"><span>所属 Run</span><strong>#${esc(activeRun?.run_id || '—')}</strong></div>
+        </div>`;
+    }
+
+    return `${html}<div class="ngw-board">
+      <div class="card ngw-cal">
+        <div class="ngw-cal-top">
+          <div class="ngw-cal-left"><strong>近 ${n(range)} 天 Nightly 门禁日历</strong><span class="muted">${runMeta}</span></div>
+          <div class="seg" role="group" aria-label="切换时间窗口">${[7, 14].map((r) => `<button type="button" class="${range === r ? 'on' : ''}" data-ngw-range="${r}">近 ${r} 天</button>`).join('')}</div>
+        </div>
+        <div class="ngw-day-strip">${dayStripHtml}</div>
+      </div>
+      <div class="card ngw-wall">
+        <div class="ngw-wall-head">
+          <div class="ngw-wall-title"><h3>${esc(activeDay || '最新')} 全景健康墙</h3>${wallSummaryBadge}</div>
+          <div class="ngw-legend"><span><i class="ngw-lg good"></i>通过</span><span><i class="ngw-lg bad"></i>失败</span><span><i class="ngw-lg warn"></i>评分异常</span><span><i class="ngw-lg empty"></i>未运行</span><span class="muted">· 色块底条 = 近 ${n(range)} 天轨迹</span></div>
+        </div>
+        <div class="ngw-groups">${wallGroupsHtml}</div>
+      </div>
+      <div class="card ngw-inspector" aria-label="选中项详情检查器">${inspectorHtml}</div>
+    </div>`;
   }
 
   // E2E run records: each unexpired e2e-results on the board lists its Playwright
@@ -1039,12 +1325,15 @@
     const ids = lineRunIds();
     return (STATE.e2e?.records || []).filter(r => ids.has(r.run_id) && /^data\/e2e\/\d+\.json$/.test(r.steps || ''));
   }
+  const E2E_HISTORY_HIDDEN_SLICES = new Set(['desktop-evidence-desktop-runs-mocked']);
   function e2eCaseGroups() {
     const groups = new Map();
+    // Slices shown in the case matrix above are not listed again in the execution history.
+    const shown = e2eBoardSlices();
     for (const record of e2eRecords()) {
       const doc = STATE.e2eSteps[e2eDataKey(record)];
       for (const slice of doc?.slices || []) {
-        if (typeof slice?.slice !== 'string' || !Array.isArray(slice.cases)) continue;
+        if (typeof slice?.slice !== 'string' || !Array.isArray(slice.cases) || shown.has(slice.slice) || E2E_HISTORY_HIDDEN_SLICES.has(slice.slice)) continue;
         for (const [position, c] of slice.cases.entries()) {
           if (!c || typeof c.title !== 'string' || !E2E_ORDER.includes(c.status)) continue;
           const file = typeof c.file === 'string' ? c.file : '';
@@ -1069,7 +1358,7 @@
     const latest = item.history.at(-1).c;
     const points = item.history.map(({record, c}) => {
       const href = caseHTMLPath(c, record, item.slice);
-      const viewer = href ? `./e2e-report.html?${new URLSearchParams({ src: href.slice(2), line: currentLine(STATE.snap).key, case: item.key })}` : '';
+      const viewer = e2eCaseViewer(record, item.slice, item.key, c.html);
       const description = `${date(record.created_at)} · ${E2E_NAME[c.status]} · 耗时 ${msText(c.duration_ms)} · ${record.title || 'run'} ${record.run_id}${c.project ? ` · ${c.project}` : ''}${href ? ' · 打开执行记录 HTML' : ''}`;
       const content = `<span class="e2e-status-mark ${esc(c.status)}" aria-hidden="true">${E2E_MARK[c.status]}</span>`;
       return `<li class="e2e-history-point ${esc(c.status)}" data-e2e-artifact="${esc(record.artifact_id)}">${href
@@ -1080,11 +1369,311 @@
       <div class="sub e2e-case-file"><code>${esc(item.file)}</code></div>
       <ol class="e2e-timeline" aria-label="${esc(item.title)}的执行历史">${points}</ol></article>`;
   }
+  // --- E2E 门禁总览（方案 A：L3 / L4 / L5 门禁卡片 + 极简用例表 + 右侧详情抽屉）---
+  const E2E_GATE_TIERS = [
+    { key: 'merge', label: 'L3 · Merge 门禁', short: 'L3' },
+    { key: 'daily', label: 'L4 · Daily 每日', short: 'L4' },
+    { key: 'release', label: 'L5 · Release 发布', short: 'L5' },
+  ];
+  function e2eGateSuite(row) {
+    const raw = row.name.raw || '';
+    if (/^da-/i.test(raw)) return { key: 'BiomniBench-DA', tag: 'DA' };
+    if (/^DRB-/i.test(raw)) return { key: 'DeepResearchBench', tag: 'DRB' };
+    if (/^TC-/i.test(raw)) return { key: 'TC & PUCT', tag: 'TC' };
+    if (/^PUCT/i.test(raw)) return { key: 'TC & PUCT', tag: 'PUCT' };
+    if (raw.includes('::')) return { key: 'Playwright Real', tag: row.name.tag || 'Playwright' };
+    return { key: row.name.group || '基准用例', tag: row.name.tag || 'CASE' };
+  }
+  function e2eGateRowSummary(row, extra) {
+    const parts = [];
+    if (row.values[0] != null) parts.push(`${SUMMARY_METRICS[0].format(row.values[0])} 分`);
+    if (row.values[3] != null) parts.push(`${SUMMARY_METRICS[3].format(row.values[3])} GB`);
+    if (row.values[2] != null) parts.push(`${SUMMARY_METRICS[2].format(row.values[2])} min`);
+    if (row.values[1] != null) parts.push(SUMMARY_METRICS[1].format(row.values[1]));
+    if (!parts.length && extra.toolCalls) parts.push(`${extra.toolCalls} calls`);
+    return parts.slice(0, 3).join(' · ') || '—';
+  }
+  function e2eGateRealPoints(d, rawCase) {
+    const raw = String(rawCase || '');
+    const hist = Array.isArray(d?.score_history?.[raw]) ? d.score_history[raw].slice() : [];
+    const report = d?.score_report || (d?.executed || []).find((entry) => entry.artifact?.startsWith('real-e2e-results') && entry.scores?.length);
+    const latestRow = (report?.scores || []).find((row) => row.case === raw);
+    if (!hist.length && latestRow) {
+      hist.push({ ...latestRow, run_id: report.run_id, attempt: report.attempt, created_at: report.created_at, url: report.url });
+    }
+    return hist.sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || Number(a.run_id) - Number(b.run_id));
+  }
+  function e2eGateHistoryDots(report, history, table, rawCase, realPoints) {
+    const items = [];
+    const seen = new Set();
+    const sources = [...(Array.isArray(history) ? history : []), report]
+      .filter((item) => item && item.artifact === report.artifact && item.table?.title === table.title && item.table?.group?.key === table.group?.key)
+      .sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || Number(a.run_id) - Number(b.run_id));
+    for (const item of sources) {
+      const id = `${item.run_id}:${item.attempt ?? ''}:${item.created_at || ''}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const caseKey = summaryColumn(item.table, 'case', 'case');
+      const statusKey = summaryColumn(item.table, 'status', 'status');
+      const found = (item.table.rows || []).find((r) => String(r[caseKey] || '') === rawCase);
+      if (found) items.push({ status: String(found[statusKey] || '').toLowerCase(), created_at: item.created_at, run_id: item.run_id, url: item.run_url || item.url });
+    }
+    if (realPoints.length > items.length) {
+      return realPoints.slice(-14).map((p) => ({
+        status: p.delivery === 'passed' ? 'passed' : p.delivery === 'failed' ? 'failed' : 'skipped',
+        created_at: p.created_at || '',
+        run_id: p.run_id || '',
+        url: p.url || '',
+      }));
+    }
+    return items.slice(-14);
+  }
+  function e2eGateSection() {
+    const d = lineSection(STATE.snap, 'tests')?.data;
+    if (!d) return '';
+    const reports = (d.summary_tables ?? d.executed ?? []).filter((r) => r?.table);
+    const history = Array.isArray(d.summary_table_history) ? d.summary_table_history : [];
+    if (!reports.length) return '';
+    const view = STATE.e2eGateView;
+    const groupOf = (r) => r.table?.group?.key || '(ungrouped)';
+    const latestByTier = new Map();
+    for (const r of reports) {
+      const key = groupOf(r);
+      if (!latestByTier.has(key) || (Date.parse(r.created_at) || 0) > (Date.parse(latestByTier.get(key).created_at) || 0)) {
+        latestByTier.set(key, r);
+      }
+    }
+    const knownKeys = new Set(E2E_GATE_TIERS.map((t) => t.key));
+    const customTiers = [...latestByTier.entries()]
+      .filter(([k]) => !knownKeys.has(k) && k !== '(ungrouped)')
+      .map(([k, r]) => ({ key: k, label: r.table?.group?.label || k, short: k, report: r }));
+    const tiers = customTiers.length && !E2E_GATE_TIERS.some((t) => latestByTier.has(t.key))
+      ? customTiers
+      : [...E2E_GATE_TIERS.map((t) => ({ ...t, report: latestByTier.get(t.key) || null })), ...customTiers];
+    if (latestByTier.has('(ungrouped)')) tiers.push({ key: '(ungrouped)', label: '未分组（旧报告）', short: '旧', report: latestByTier.get('(ungrouped)') });
+    const availableTiers = tiers.filter((t) => t.report);
+    if (!availableTiers.some((t) => t.key === view.tier)) {
+      const troubled = availableTiers.find((t) => (t.report.totals?.failed || 0) > 0);
+      const release = availableTiers.find((t) => t.key === 'release');
+      view.tier = (troubled || release || availableTiers[0]).key;
+      view.suite = 'ALL';
+      view.caseRaw = '';
+    }
+    const activeTier = tiers.find((t) => t.key === view.tier) || availableTiers[0];
+    const report = activeTier.report, table = report.table, totals = report.totals || {};
+    const toolKey = summaryColumn(table, 'tool calls', 'tool_calls');
+    const genTokKey = summaryColumn(table, 'generated tokens', 'generated_tokens');
+    const judgeTokKey = summaryColumn(table, 'judge tokens', 'judge_tokens');
+    const caseKey = summaryColumn(table, 'case', 'case');
+    const rawMap = new Map((table.rows || []).map((r) => [String(r[caseKey] || ''), r]));
+    const cleanVal = (v) => (v == null || /^(?:n\/a|na|null|none|[-—]|)$/i.test(String(v).trim()) ? '' : String(v).trim());
+    const rows = summaryRows(table).map((row) => {
+      const rawRow = rawMap.get(row.name.raw) || {};
+      const suite = e2eGateSuite(row);
+      const extra = {
+        toolCalls: cleanVal(rawRow[toolKey]),
+        genTokens: cleanVal(rawRow[genTokKey]),
+        judgeTokens: cleanVal(rawRow[judgeTokKey]),
+      };
+      return { ...row, suite: suite.key, suiteTag: suite.tag, extra, summaryMetric: e2eGateRowSummary(row, extra) };
+    }).sort((a, b) => (SUMMARY_ORDER[a.status] ?? 4) - (SUMMARY_ORDER[b.status] ?? 4) || a.name.title.localeCompare(b.name.title, 'zh-CN'));
+
+    // Top 3 Gate Cards
+    const gateCards = tiers.map((t) => {
+      const r = t.report, cnt = r?.totals || {};
+      const executed = (cnt.tests || 0) - (cnt.skipped || 0);
+      const rate = executed > 0 ? (cnt.passed / executed) * 100 : null;
+      const isSelected = t.key === activeTier.key;
+      const tone = !r ? 'empty' : cnt.failed ? 'bad' : cnt.flaky ? 'warn' : cnt.tests ? 'good' : 'empty';
+      const statusBadge = !r ? badge('暂无数据', '') : cnt.failed ? badge(`阻断 · ${n(cnt.failed)} 失败`, 'bad') : cnt.flaky ? badge(`抖动 · ${n(cnt.flaky)} 重试`, 'warn') : badge('全部通过', 'good');
+      const inner = `<div class="e2eg-card-top"><span class="e2eg-card-title"><span class="e2eg-dot ${tone}" aria-hidden="true"></span>${esc(t.label)}</span>${statusBadge}</div>
+        <div class="e2eg-card-body"><div class="e2eg-card-num">${r ? `${n(cnt.passed ?? 0)}<small> / ${n(cnt.tests ?? 0)}</small>` : '—'}</div>
+        <div class="e2eg-card-sub">${r ? `${rate != null ? `通过率 ${pct(rate)}` : '无有效用例'} · ${esc(shortDateTime(r.created_at))}` : '当前分支线暂无该层记录'}</div></div>`;
+      return r
+        ? `<button type="button" class="e2eg-card ${tone}${isSelected ? ' on' : ''}" data-e2eg-tier="${esc(t.key)}" aria-pressed="${isSelected}">${inner}</button>`
+        : `<div class="e2eg-card empty" aria-disabled="true">${inner}</div>`;
+    }).join('');
+
+    // Suite breakdown
+    const suiteStats = new Map();
+    for (const row of rows) {
+      const s = suiteStats.get(row.suite) || { key: row.suite, total: 0, passed: 0, failed: 0, flaky: 0, scores: [], durations: [] };
+      s.total++;
+      if (row.status === 'passed') s.passed++;
+      else if (row.status === 'failed') s.failed++;
+      else if (row.status === 'flaky') s.flaky++;
+      if (row.values[0] != null) s.scores.push(row.values[0]);
+      if (row.values[2] != null) s.durations.push(row.values[2]);
+      suiteStats.set(row.suite, s);
+    }
+    const suites = [...suiteStats.values()].sort((a, b) => (b.failed - a.failed) || (b.total - a.total));
+    if (view.suite !== 'ALL' && !suiteStats.has(view.suite)) view.suite = 'ALL';
+
+    const suiteBar = suites.length > 1 ? `<div class="e2eg-suite-bar">
+      <div class="e2eg-suite-pills" role="tablist" aria-label="按套组筛选">
+        <button type="button" class="e2eg-pill${view.suite === 'ALL' ? ' on' : ''}" data-e2eg-suite="ALL">全部 (${n(rows.length)})</button>
+        ${suites.map((s) => `<button type="button" class="e2eg-pill${view.suite === s.key ? ' on' : ''}" data-e2eg-suite="${esc(s.key)}">${esc(s.key)} (${n(s.total)})${s.failed ? ' <span class="e2eg-pill-bad" aria-label="存在失败">●</span>' : ''}</button>`).join('')}
+      </div>
+      <div class="e2eg-suite-strip">${suites.map((s) => {
+        const extra = s.scores.length ? ` · 均分 ${(s.scores.reduce((a, b) => a + b, 0) / s.scores.length).toFixed(1)}`
+          : s.durations.length ? ` · 均耗时 ${(s.durations.reduce((a, b) => a + b, 0) / s.durations.length).toFixed(0)}m` : '';
+        const toneCls = s.failed ? 'bad-text' : s.flaky ? 'ue2e-flaky-text' : 'good-text';
+        return `<div class="e2eg-suite-tile"><span>${esc(s.key)}</span><strong class="${toneCls}">${n(s.passed)}/${n(s.total)}${s.failed ? ` · ${n(s.failed)} 失败` : esc(extra)}</strong></div>`;
+      }).join('')}</div>
+    </div>` : '';
+
+    // Filter rows
+    const q = view.q.trim().toLowerCase(), stFilter = view.status;
+    const countOf = (st) => rows.filter((r) => (view.suite === 'ALL' || r.suite === view.suite) && (!st || r.status === st)).length;
+    const filtered = rows.filter((r) => (view.suite === 'ALL' || r.suite === view.suite)
+      && (!stFilter || r.status === stFilter)
+      && (!q || `${r.name.title} ${r.name.file} ${r.name.describe} ${r.name.raw} ${r.suite}`.toLowerCase().includes(q)));
+
+    if (!filtered.some((r) => r.name.raw === view.caseRaw)) {
+      view.caseRaw = filtered[0]?.name.raw || '';
+    }
+    const selected = filtered.find((r) => r.name.raw === view.caseRaw) || filtered[0] || null;
+
+    // Left list
+    const listHtml = filtered.length ? filtered.map((row) => {
+      const isSel = selected && row.name.raw === selected.name.raw;
+      const st = SUMMARY_STATUS[row.status] || [row.status || '—', ''];
+      const sub = row.name.file ? `${row.name.file}${row.name.describe ? ` · ${row.name.describe}` : ''}` : row.suite;
+      return `<button type="button" class="e2eg-row ${esc(row.status)}${isSel ? ' on' : ''}" data-e2eg-case="${esc(row.name.raw)}" aria-pressed="${isSel}">
+        <div class="e2eg-row-main">
+          <div class="e2eg-row-top">${badge(st[0], st[1])}<span class="stabs-tag">${esc(row.suiteTag)}</span><span class="e2eg-row-title" title="${esc(row.name.title)}">${esc(row.name.title)}</span></div>
+          <div class="e2eg-row-sub"><code>${esc(sub)}</code></div>
+        </div>
+        <div class="e2eg-row-right"><span class="e2eg-row-metric">${esc(row.summaryMetric)}</span><span class="e2eg-row-action">${isSel ? '查看中 ›' : '详情 ›'}</span></div>
+      </button>`;
+    }).join('') : empty(rows.length ? '没有符合条件的用例' : '该层级暂无用例数据');
+
+    // Right detail drawer
+    let drawerHtml = `<div class="e2eg-drawer-empty">${empty('点击左侧任意用例查看详情')}</div>`;
+    if (selected) {
+      const st = SUMMARY_STATUS[selected.status] || [selected.status || '—', ''];
+      const realPoints = e2eGateRealPoints(d, selected.name.raw);
+      const dots = e2eGateHistoryDots(report, history, table, selected.name.raw, realPoints);
+      const dotHtml = dots.map((pt) => {
+        const cls = pt.status === 'failed' ? 'bad' : pt.status === 'flaky' ? 'warn' : pt.status === 'passed' ? 'good' : 'skipped';
+        const mk = pt.status === 'failed' ? '✕' : pt.status === 'flaky' ? '↻' : pt.status === 'passed' ? '✓' : '−';
+        const bp = beijingParts(pt.created_at);
+        const shortDay = bp.day ? bp.day.slice(5, 10) : '—';
+        const desc = `${date(pt.created_at)} · ${SUMMARY_STATUS[pt.status]?.[0] || pt.status}${pt.run_id ? ` · run #${pt.run_id}` : ''}`;
+        const markEl = /^https:\/\//.test(pt.url || '')
+          ? `<a class="e2eg-dot-cell ${cls}" href="${esc(pt.url)}" target="_blank" rel="noopener"${tip(desc)} aria-label="${esc(desc)}">${mk}</a>`
+          : `<span class="e2eg-dot-cell ${cls}"${tip(desc)} aria-label="${esc(desc)}">${mk}</span>`;
+        return `<div class="e2eg-dot-item">${markEl}<span class="e2eg-dot-date">${esc(shortDay)}</span></div>`;
+      }).join('');
+      const firstDay = dots.length ? beijingParts(dots[0].created_at).day.slice(5, 10) : '';
+      const lastDay = dots.length ? beijingParts(dots.at(-1).created_at).day.slice(5, 10) : '';
+      const spanText = firstDay && lastDay ? (firstDay === lastDay ? firstDay : `${firstDay} ～ ${lastDay}`) : '';
+
+      // Single-metric trend chart with clickable metric switcher:
+      // Prefer the exact metrics from Real E2E quality scores (e.g. Held-out test, Baseline gate,
+      // Best gate, LLM judge, RACE, Judge total, 运行耗时); fall back to summary_tables metrics.
+      let trendHtml = '';
+      if (realPoints.length) {
+        const latestReal = realPoints.at(-1);
+        const metricMap = new Map();
+        for (const pt of realPoints) for (const m of pt.metrics || []) if (!metricMap.has(metricKey(m))) metricMap.set(metricKey(m), { id: `${m.label}||${m.unit}`, key: metricKey(m), label: m.label, unit: m.unit });
+        const realMetrics = [...metricMap.values(), { id: 'duration_ms', key: 'duration_ms', label: '运行耗时', unit: 'duration_ms' }];
+        if (!realMetrics.some((m) => m.id === view.metric)) view.metric = realMetrics[0].id;
+        const activeMetric = realMetrics.find((m) => m.id === view.metric) || realMetrics[0];
+        const isDur = activeMetric.unit === 'duration_ms';
+        const current = isDur ? null : (latestReal.metrics || []).find((m) => metricKey(m) === activeMetric.key);
+        const now = isDur ? msText(latestReal.duration_ms) : current ? `${scoreText(current)}${scoreSource(current)}` : '本次无此指标';
+        const chart = realTrendChart(realPoints, activeMetric);
+        trendHtml = `<div class="e2eg-drawer-trend">
+          <div class="e2eg-drawer-trend-head"><span>历史指标趋势（近 ${n(realPoints.length)} 次 · 最新 ${esc(now)}）</span></div>
+          <div class="e2eg-metric-tabs" role="group" aria-label="切换指标">${realMetrics.map((m) => `<button type="button" class="e2eg-metric-btn${m.id === activeMetric.id ? ' on' : ''}" data-e2eg-metric="${esc(m.id)}">${esc(m.label)}</button>`).join('')}</div>
+          ${chart || '<div class="muted real-trend-empty">还没有可画的数值</div>'}
+        </div>`;
+      } else {
+        const obs = summaryObservations(report, history, table).get(selected.name.raw) || [];
+        const availMetrics = SUMMARY_METRICS.filter((m, idx) => obs.some((p) => p.values[idx] != null));
+        if (availMetrics.length) {
+          if (!availMetrics.some((m) => m.key === view.metric)) view.metric = availMetrics[0].key;
+          const activeMetric = availMetrics.find((m) => m.key === view.metric) || availMetrics[0];
+          const mIdx = SUMMARY_METRICS.indexOf(activeMetric);
+          const pts = obs.map((p) => ({ value: p.values[mIdx], created_at: p.created_at, run_id: p.run_id, url: p.url }));
+          const latestVal = selected.values[mIdx];
+          trendHtml = `<div class="e2eg-drawer-trend">
+            <div class="e2eg-drawer-trend-head"><span>历史指标趋势（近 ${n(pts.length)} 次${latestVal != null ? ` · 最新 ${esc(activeMetric.format(latestVal))}` : ''}）</span></div>
+            <div class="e2eg-metric-tabs" role="group" aria-label="切换指标">${availMetrics.map((m) => `<button type="button" class="e2eg-metric-btn${m.key === activeMetric.key ? ' on' : ''}" data-e2eg-metric="${esc(m.key)}">${esc(m.label.split(' ')[0])}</button>`).join('')}</div>
+            ${summaryTrendChart(pts, activeMetric)}
+          </div>`;
+        }
+      }
+
+      const kpiCards = [
+        { label: '评分', value: selected.values[0] != null ? SUMMARY_METRICS[0].format(selected.values[0]) : '—' },
+        { label: '耗时', value: selected.values[2] != null ? `${SUMMARY_METRICS[2].format(selected.values[2])} min` : '—' },
+        { label: 'Total Tokens', value: selected.values[1] != null ? SUMMARY_METRICS[1].format(selected.values[1]) : '—' },
+        selected.values[3] != null
+          ? { label: '峰值内存', value: `${SUMMARY_METRICS[3].format(selected.values[3])} GB` }
+          : { label: 'Tool Calls', value: selected.extra.toolCalls || '—' },
+      ];
+      const extraChips = [
+        selected.extra.genTokens ? `生成 Tokens: ${selected.extra.genTokens}` : '',
+        selected.extra.judgeTokens ? `评分 Tokens: ${selected.extra.judgeTokens}` : '',
+        selected.values[3] != null && selected.extra.toolCalls ? `Tool Calls: ${selected.extra.toolCalls}` : '',
+      ].filter(Boolean);
+
+      const hasRealReport = Boolean(realPoints.length || /^(?:da-|DRB-|TC-|PUCT)/i.test(selected.name.raw));
+      const runHref = report.run_url || report.url || '';
+      const actions = [
+        hasRealReport ? `<a class="btn primary" href="${esc(realCaseHref(selected.name.raw))}">打开旅程报告 (real-e2e.html) ↗</a>` : '',
+        /^https:\/\//.test(runHref) ? link(runHref, `GitHub Run #${esc(report.run_id)} ↗`, ' class="btn"') : '',
+        /^https:\/\//.test(report.url || '') && report.url !== runHref ? link(report.url, `${esc(report.artifact)} ↗`, ' class="btn"') : '',
+      ].filter(Boolean).join('');
+
+      drawerHtml = `<div class="e2eg-drawer-head">
+          <div class="e2eg-drawer-tags"><span class="stabs-tag">${esc(activeTier.short)} · ${esc(selected.suite)}</span>${badge(st[0], st[1])}</div>
+          <h4 class="e2eg-drawer-title">${esc(selected.name.title)}</h4>
+          <div class="e2eg-drawer-sub"><code>${esc(selected.name.file || selected.name.raw)}</code>${selected.name.describe ? ` · ${esc(selected.name.describe)}` : ''}</div>
+          <div class="e2eg-drawer-meta muted">Run #${esc(report.run_id)} · ${esc(shortDateTime(report.created_at))} · <code>${esc(report.branch || '—')}</code></div>
+        </div>
+        ${dots.length ? `<div class="e2eg-drawer-hist"><div class="e2eg-drawer-label"><span>最近 ${n(dots.length)} 次执行状态${spanText ? `（${esc(spanText)}）` : ''}</span><span class="muted">最多近 14 次 · 旧 → 新</span></div><div class="e2eg-dots">${dotHtml}</div></div>` : ''}
+        <div class="e2eg-kpis">${kpiCards.map((k) => `<div class="e2eg-kpi"><span>${esc(k.label)}</span><strong>${esc(k.value)}</strong></div>`).join('')}</div>
+        ${extraChips.length ? `<div class="e2eg-extra">${extraChips.map((c) => `<span>${esc(c)}</span>`).join('')}</div>` : ''}
+        ${trendHtml}
+        ${actions ? `<div class="e2eg-actions">${actions}</div>` : ''}`;
+    }
+
+    const filters = `<div class="filters e2eg-filters"><div class="seg" role="group" aria-label="按结果筛选">${[['', '全部'], ['failed', '失败'], ['flaky', '重试'], ['passed', '通过']].map(([k, lbl]) => `<button type="button" class="${stFilter === k ? 'on' : ''}" data-e2eg-status="${k}">${lbl} <span class="num">${n(countOf(k))}</span></button>`).join('')}</div><input type="search" data-e2eg-q value="${esc(view.q)}" placeholder="搜索用例、spec 文件" aria-label="搜索 L3/L4/L5 用例"></div>`;
+
+    return `<div class="e2eg-board">
+      <div class="e2eg-cards" role="tablist" aria-label="L3 / L4 / L5 门禁层级">${gateCards}</div>
+      <div class="card e2eg-panel">
+        ${suiteBar}
+        ${filters}
+        <div class="e2eg-split">
+          <div class="e2eg-list-wrap">
+            <div class="e2eg-list-head"><span>${esc(activeTier.label)} 用例（失败优先）</span><span class="num">${n(filtered.length)} / ${n(rows.length)}</span></div>
+            <div class="e2eg-list">${listHtml}</div>
+          </div>
+          <aside class="e2eg-drawer" aria-label="用例详情">${drawerHtml}</aside>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function e2eHistoryContent() {
+    const gateHtml = e2eGateSection();
     const groups = e2eCaseGroups(), filter = STATE.e2eFilter, records = e2eRecords();
     const count = groups.reduce((sum, g) => sum + g.cases.length, 0);
-    let html = sectionHead('E2E 执行记录', `${n(groups.length)} 个类别 · ${n(count)} 个用例 · 保留期内的执行历史`);
-    if (!STATE.e2e) return html + `<div class="card">${empty('尚未读取到 E2E 执行记录')}</div>`;
+    // Every retained slice is already in the matrix and no L3/L4/L5 gate tables exist: omit section.
+    if (!gateHtml && STATE.e2e && !count) return '';
+    const subParts = [];
+    if (gateHtml) subParts.push('L3 / L4 / L5 门禁状态与用例详情');
+    if (count) subParts.push(`${n(groups.length)} 个补充类别 · ${n(count)} 个用例`);
+    let html = sectionHead('E2E 执行记录', subParts.join(' · ') || 'L3 / L4 / L5 门禁状态与执行历史');
+    if (gateHtml) html += gateHtml;
+    if (!count) {
+      if (!gateHtml && !STATE.e2e) return html + `<div class="card">${empty('尚未读取到 E2E 执行记录')}</div>`;
+      return html;
+    }
     const options = ['', ...E2E_ORDER].map(k => `<option value="${k}"${filter.status === k ? ' selected' : ''}>${k ? `最新${E2E_NAME[k]}` : '全部结果'}</option>`).join('');
     html += `<div class="filters e2e-filters"><select data-e2e-filter="status" aria-label="按最新结果筛选">${options}</select><input type="search" data-e2e-filter="q" value="${esc(filter.q)}" placeholder="搜索类别、用例、文件" aria-label="搜索用例"></div>`;
     const loading = records.filter(r => STATE.e2eLoading.has(e2eDataKey(r))).length;
@@ -1104,12 +1693,15 @@
     if (!visible.length && !loading) html += empty(count ? '没有符合条件的用例' : '该分支线暂时没有可展示的用例执行历史');
     return html;
   }
-  const e2eRecordsSection = () => `<div id="e2e-records">${e2eHistoryContent()}</div>`;
   function renderE2EHistory() {
     const box = $('#e2e-records');
     if (!box) return;
-    const focus = document.activeElement, key = focus?.dataset?.e2eFilter, pos = focus?.selectionStart;
-    box.innerHTML = e2eHistoryContent();
+    // Step documents feed both the timeline below and the quality board above it.
+    rerenderUiE2e();
+    const focus = document.activeElement, key = focus?.dataset?.e2eFilter, isGateQ = focus?.matches?.('[data-e2eg-q]'), pos = focus?.selectionStart;
+    const content = e2eHistoryContent();
+    box.innerHTML = content;
+    document.querySelector('[data-ue2e-jump="e2e-records"]')?.toggleAttribute('hidden', !content);
     if (returnFocus.e2ePending && STATE.tab === 'tests') {
       const target = [...box.querySelectorAll('[data-e2e-case]')]
         .find((item) => item.dataset.e2eCase === returnFocus.e2eKey);
@@ -1124,7 +1716,11 @@
         });
       }
     }
-    if (key) {
+    if (isGateQ) {
+      const el = box.querySelector('[data-e2eg-q]');
+      el?.focus({ preventScroll: true });
+      if (el && pos != null) try { el.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    } else if (key) {
       const el = $(`[data-e2e-filter="${key}"]`, box);
       el?.focus({preventScroll: true});
       if (el?.type === 'search' && pos != null) el.setSelectionRange(pos, pos);
@@ -1158,65 +1754,1077 @@
     }));
   }
 
-  function summaryTables(reports) {
-    const available = reports.filter(report => report.table);
-    if (!available.length) return '';
-    const key = report => JSON.stringify(report.table.group?.key ?? null);
-    const groups = new Map(available.map(report => [key(report), report.table.group?.label || '未分组（旧报告）']));
-    const selected = groups.has(STATE.summaryGroup) ? STATE.summaryGroup : '';
-    let html = sectionHead('用例执行表', '每组保留最近有表格的运行；各组用例数独立，不累加。');
-    if (groups.size > 1) html += `<div class="filters"><label>表格分组 <select data-summary-group aria-label="表格分组"><option value="">全部分组</option>${[...groups].map(([value, label]) => `<option value="${esc(value)}" ${selected === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label></div>`;
-    return html + available.filter(report => !selected || key(report) === selected).map(report => {
-      const {title, columns, rows} = report.table;
-      // Cells already contain the producer's final display values. Keep both
-      // axes in declared order and render every cell as text.
-      const counts = report.totals;
-      const countText = [['用例', 'tests'], ['通过', 'passed'], ['失败', 'failed'], ['跳过', 'skipped'], ['重试通过', 'flaky']]
-        .map(([label, field]) => `<span>${label} ${n(counts?.[field])}</span>`).join(' · ');
-      return `<section class="card summary-table" data-summary-group="${esc(report.table.group?.key || '')}"><h3>${esc(title)}</h3><p>${badge(report.table.group?.label || '未分组（旧报告）', 'info')} <span class="summary-counts">${countText}</span></p><p class="muted">${link(report.run_url || report.url, `run #${esc(report.run_id)} / attempt ${esc(report.attempt ?? '—')}`)} · ${date(report.created_at)} · <code>${esc(report.branch)}</code> · <code title="${esc(report.sha)}">${esc(report.sha?.slice(0, 12))}</code> · ${link(report.url, esc(report.artifact))}</p><div class="table-wrap" tabindex="0" role="region" aria-label="${esc(title)}"><table><thead><tr>${columns.map(column => `<th scope="col">${esc(column.label)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${columns.map(column => `<td>${esc(row[column.key])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>`;
+  function summaryScoreValue(value) {
+    if (value == null || String(value).trim() === '') return null;
+    const text = String(value).trim().replace(/,/g, '');
+    if (!text || /^(?:n\/a|na|null|none|[-—])$/i.test(text)) return null;
+    const number = Number(text.replace(/%$/, ''));
+    return Number.isFinite(number) ? number : null;
+  }
+
+  function summaryTokensValue(value) {
+    if (value == null || String(value).trim() === '') return null;
+    const text = String(value).trim().replace(/,/g, '');
+    if (!text || /^(?:n\/a|na|null|none|[-—])$/i.test(text)) return null;
+    const match = text.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([kKmMgGbB])?$/);
+    if (!match) return null;
+    const number = Number(match[1]);
+    const multiplier = { k: 1e3, m: 1e6, g: 1e9, b: 1e9 }[(match[2] || '').toLowerCase()] || 1;
+    const result = number * multiplier;
+    return Number.isFinite(result) ? result : null;
+  }
+
+  // --- 用例执行表 -------------------------------------------------------------------
+  // One tab per table group (L5 release / L4 daily / L3 merge / legacy). Every tab keeps a
+  // trend on top and the case table below. BiomniBench-DA tabs chart one metric of one DA
+  // case at a time (the metrics have different units, so they never share an axis); other
+  // tabs chart the strict pass rate. Rows are grouped by spec file with failures first, and
+  // columns without any value are hidden.
+  const SUMMARY_STATUS = { passed: ['通过', 'good'], failed: ['失败', 'bad'], flaky: ['重试通过', 'warn'], skipped: ['跳过', ''] };
+  const SUMMARY_ORDER = { failed: 0, flaky: 1, skipped: 2, passed: 3 };
+  const summaryTokensText = (v) => {
+    const abs = Math.abs(v), text = (x) => Number(x.toFixed(1)).toString();
+    return abs >= 1e9 ? `${text(v / 1e9)}B` : abs >= 1e6 ? `${text(v / 1e6)}M` : abs >= 1e3 ? `${text(v / 1e3)}K` : text(v);
+  };
+  const SUMMARY_METRICS = [
+    { key: 'score', label: '评分', column: 'score', parse: summaryScoreValue, format: (v) => v.toFixed(2) },
+    { key: 'tokens', label: 'Tokens', column: 'total tokens', parse: summaryTokensValue, format: summaryTokensText },
+    { key: 'duration', label: '耗时 (min)', column: 'duration min', parse: summaryScoreValue, format: (v) => String(Number(v.toFixed(1))) },
+    { key: 'memory', label: '内存 (GB)', column: 'peak memory GB', parse: summaryScoreValue, format: (v) => String(Number(v.toFixed(2))) },
+  ];
+  // Producer column keys are opaque; resolve by label with the key as fallback.
+  function summaryColumn(table, label, fallback) {
+    const columns = table?.columns || [];
+    return columns.find((column) => String(column.label || '').trim().toLowerCase() === label.toLowerCase())?.key
+      || columns.find((column) => column.key === fallback)?.key || fallback;
+  }
+  // Playwright test ids look like "playwright:test/<file>.spec.ts::real/<file>.spec.ts/L3-<title>";
+  // keep the file, the describe path and the decoded title, and never lose the raw id.
+  function summaryCaseName(raw) {
+    const text = String(raw || '');
+    const decode = (value) => { try { return decodeURIComponent(value); } catch (e) { return value; } };
+    if (!text.includes('::')) {
+      const source = /^da-/i.test(text) ? 'BiomniBench-DA' : /^DRB-/i.test(text) ? 'DeepResearchBench' : /^PUCT/i.test(text) ? 'PUCT' : /^TC-/i.test(text) ? 'TC' : '';
+      return { raw: text, title: text, file: '', describe: '', group: '基准用例', tag: source };
+    }
+    const [path = '', rest = ''] = text.split('::');
+    const file = path.split('/').pop().trim();
+    const segments = rest.split('/').slice(1).filter((segment, index) => !(index === 0 && segment === file));
+    const last = decode(segments.pop() || '');
+    const tag = /^(L\d)-/.exec(last)?.[1]?.toUpperCase() || '';
+    const stem = file.replace(/\.spec\.ts$/i, '');
+    const describe = segments.map(decode).filter((segment) => segment && segment !== stem && segment !== file).join(' › ');
+    return { raw: text, title: last.replace(/^L\d-\s*/, ''), file, describe, group: file || '未识别文件', tag };
+  }
+  function summaryRows(table) {
+    const caseKey = summaryColumn(table, 'case', 'case'), statusKey = summaryColumn(table, 'status', 'status');
+    return (table.rows || []).map((row) => {
+      const status = String(row[statusKey] || '').toLowerCase();
+      return { name: summaryCaseName(row[caseKey]), status, values: SUMMARY_METRICS.map((metric) => metric.parse(row[summaryColumn(table, metric.column, metric.column)])) };
+    });
+  }
+  // Metric observations per case across the runs of the same table group.
+  function summaryObservations(report, history, table) {
+    const caseKey = summaryColumn(table, 'case', 'case');
+    const points = new Map((table.rows || []).map((row) => [String(row[caseKey] || ''), []]));
+    for (const item of Array.isArray(history) && history.length ? history : [report]) {
+      const itemTable = item.table || {};
+      if (item.artifact !== report.artifact || itemTable.title !== table.title || itemTable.group?.key !== table.group?.key) continue;
+      const itemCase = summaryColumn(itemTable, 'case', 'case');
+      const keys = SUMMARY_METRICS.map((metric) => summaryColumn(itemTable, metric.column, metric.column));
+      for (const row of itemTable.rows || []) {
+        const list = points.get(String(row[itemCase] || ''));
+        if (list) list.push({ values: keys.map((key, index) => SUMMARY_METRICS[index].parse(row[key])), created_at: item.created_at, run_id: item.run_id, url: item.run_url || item.url });
+      }
+    }
+    for (const list of points.values()) list.sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || Number(a.run_id) - Number(b.run_id));
+    return points;
+  }
+  function summaryTrendChart(points, metric) {
+    const measured = points.filter((point) => point.value != null);
+    if (!measured.length) return `<div class="muted stabs-chart-empty">没有可用的 ${esc(metric.label)}数值</div>`;
+    const w = 640, h = 200, left = 56, right = 16, top = 14, bottom = 30;
+    const low = Math.min(...measured.map((point) => point.value)), high = Math.max(...measured.map((point) => point.value));
+    const span = high - low || Math.max(Math.abs(high), 1) * .2 || 1;
+    const yMin = low - span * .15, yMax = high + span * .15, range = yMax - yMin;
+    const xAt = (index) => points.length === 1 ? (left + w - right) / 2 : left + index * (w - left - right) / (points.length - 1);
+    const yAt = (value) => top + (yMax - value) / range * (h - top - bottom);
+    const grid = [yMax, yMin + range / 2, yMin].map((value) => `<line class="stabs-grid" x1="${left}" x2="${w - right}" y1="${yAt(value).toFixed(1)}" y2="${yAt(value).toFixed(1)}"></line><text class="stabs-tick" x="${left - 8}" y="${(yAt(value) + 4).toFixed(1)}" text-anchor="end">${esc(metric.format(value))}</text>`).join('');
+    const line = measured.length > 1 ? `<polyline class="stabs-line" points="${measured.map((point) => `${xAt(point.index).toFixed(1)},${yAt(point.value).toFixed(1)}`).join(' ')}"></polyline>` : '';
+    const dots = measured.map((point) => {
+      const label = `${date(point.created_at)} · ${metric.label} ${metric.format(point.value)} · run ${point.run_id}`;
+      const dot = `<circle class="stabs-dot" cx="${xAt(point.index).toFixed(1)}" cy="${yAt(point.value).toFixed(1)}" r="4"${tip(label)}><title>${esc(label)}</title></circle>`;
+      return /^https:\/\//.test(point.url || '') ? link(point.url, dot, ` aria-label="${esc(label)}"`) : dot;
     }).join('');
+    const every = Math.max(1, Math.ceil(points.length / 8));
+    const labels = points.map((point, index) => index % every === 0 ? `<text class="stabs-tick" x="${xAt(index).toFixed(1)}" y="${h - 8}" text-anchor="middle">${esc(String(point.created_at || '').slice(5, 10))}</text>` : '').join('');
+    return `<svg class="stabs-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(metric.label)}趋势">${grid}${line}${dots}${labels}</svg>`;
+  }
+  function summaryTables(reports, history = []) {
+    const available = reports.filter((report) => report.table);
+    if (!available.length) return '';
+    const view = STATE.summaryView, groupOf = (report) => report.table.group?.key || '(ungrouped)';
+    const rank = { release: 0, daily: 1, merge: 2 };
+    // One tab per group: the latest run that still carries a table, highest level first.
+    const latest = new Map();
+    for (const report of available) {
+      const key = groupOf(report);
+      if (!latest.has(key) || (Date.parse(report.created_at) || 0) > (Date.parse(latest.get(key).created_at) || 0)) latest.set(key, report);
+    }
+    const tabs = [...latest.values()].sort((a, b) => (rank[groupOf(a)] ?? 3) - (rank[groupOf(b)] ?? 3));
+    if (!tabs.some((item) => groupOf(item) === view.tab)) view.tab = groupOf(tabs[0]);
+    const report = tabs.find((item) => groupOf(item) === view.tab), table = report.table, totals = report.totals || {};
+    const rows = summaryRows(table), bad = (totals.failed || 0) + (totals.flaky || 0);
+    const tabHtml = tabs.map((item) => {
+      const key = groupOf(item), count = item.totals || {}, on = key === view.tab;
+      return `<button type="button" class="stabs-tab${on ? ' on' : ''}" data-stabs-tab="${esc(key)}" aria-pressed="${on}"><span>${esc(item.table.group?.label || '未分组（旧报告）')}</span><span class="num">${n(count.passed ?? 0)}<small>/ ${n(count.tests)}</small></span>${(count.failed || 0) + (count.flaky || 0) ? badge(`失败 ${n(count.failed || 0)}`, 'bad') : badge('全部通过', 'good')}</button>`;
+    }).join('');
+    const sum = (index) => rows.reduce((acc, row) => acc + (row.values[index] || 0), 0), hasSum = (index) => rows.some((row) => row.values[index] != null);
+    const kpis = tiles([
+      { label: '用例', value: n(totals.tests), sub: `通过 ${n(totals.passed)} · 失败 ${n(totals.failed)} · 重试 ${n(totals.flaky)}${totals.skipped ? ` · 跳过 ${n(totals.skipped)}` : ''}`, tone: totals.failed ? 'bad' : totals.flaky ? 'warn' : totals.tests ? 'good' : '' },
+      { label: 'Tokens 合计', value: hasSum(1) ? summaryTokensText(sum(1)) : '—', sub: '本层用例求和' },
+      { label: '耗时合计', value: hasSum(2) ? dur(sum(2) * 60) : '—', sub: '本层用例求和' },
+      { label: '最近运行', value: `#${esc(report.run_id)}`, sub: `${shortDateTime(report.created_at)} · ${esc(report.branch || '—')}` },
+    ]);
+    const source = `<p class="muted stabs-source">${link(report.run_url || report.url, `run #${esc(report.run_id)} / attempt ${esc(report.attempt ?? '—')}`)} · ${date(report.created_at)} · <code title="${esc(report.sha)}">${esc(report.sha?.slice(0, 12) || '—')}</code> · ${link(report.url, esc(report.artifact))}</p>`;
+    const caseKey = summaryColumn(table, 'case', 'case');
+    const daNames = (table.rows || []).map((row) => String(row[caseKey] || '')).filter((name) => /^da-/i.test(name));
+    let trend;
+    if (daNames.length) {
+      if (!daNames.includes(view.case)) view.case = daNames[0];
+      if (!SUMMARY_METRICS.some((metric) => metric.key === view.metric)) view.metric = SUMMARY_METRICS[0].key;
+      const metric = SUMMARY_METRICS.find((item) => item.key === view.metric);
+      const points = (summaryObservations(report, history, table).get(view.case) || []).map((point) => ({ value: point.values[SUMMARY_METRICS.indexOf(metric)], created_at: point.created_at, run_id: point.run_id, url: point.url }));
+      trend = card('BiomniBench-DA 趋势', `<div class="stabs-toolbar"><div class="stabs-chips" role="group" aria-label="DA 用例">${daNames.map((name) => `<button type="button" class="stabs-chip${name === view.case ? ' on' : ''}" data-stabs-case="${esc(name)}" aria-pressed="${name === view.case}"><code>${esc(name)}</code></button>`).join('')}</div><div class="seg" role="group" aria-label="趋势指标">${SUMMARY_METRICS.map((item) => `<button type="button" class="${item.key === view.metric ? 'on' : ''}" data-stabs-metric="${item.key}">${esc(item.label)}</button>`).join('')}</div></div>${summaryTrendChart(points, metric)}`, { sub: `${esc(view.case)} · 每个指标单独坐标轴 · 近 ${n(points.length)} 次运行` });
+    } else {
+      const rate = (item) => { const count = item.totals || {}, executed = (count.tests || 0) - (count.skipped || 0); return executed > 0 ? (count.passed / executed) * 100 : null; };
+      // The current run is always a point, so a level without history still shows its result.
+      const items = (Array.isArray(history) ? history : []).filter((item) => item.artifact === report.artifact && item.table?.title === table.title && item.table?.group?.key === table.group?.key && String(item.run_id) !== String(report.run_id));
+      const points = [...items, report]
+        .map((item) => ({ value: rate(item), created_at: item.created_at, run_id: item.run_id, url: item.run_url || item.url }))
+        .sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || Number(a.run_id) - Number(b.run_id));
+      trend = card('严格通过率趋势', points.some((point) => point.value != null) ? summaryTrendChart(points, { label: '严格通过率', format: (value) => `${value.toFixed(1)}%` }) : empty('该层级暂无历史运行，无法绘制趋势'), { sub: `近 ${n(points.length)} 次运行 · 失败与重试不计入通过` });
+    }
+    const q = view.q.trim().toLowerCase(), filter = view.status;
+    const matches = (row) => (!filter || row.status === filter) && (!q || `${row.name.title} ${row.name.file} ${row.name.raw}`.toLowerCase().includes(q));
+    const groups = new Map();
+    for (const row of rows) {
+      if (!matches(row)) continue;
+      if (!groups.has(row.name.group)) groups.set(row.name.group, []);
+      groups.get(row.name.group).push(row);
+    }
+    const groupList = [...groups].map(([name, list]) => ({ name, list: list.sort((a, b) => (SUMMARY_ORDER[a.status] ?? 4) - (SUMMARY_ORDER[b.status] ?? 4) || a.name.title.localeCompare(b.name.title, 'zh-CN')) }));
+    const troubled = (list) => list.some((row) => row.status === 'failed' || row.status === 'flaky');
+    groupList.sort((a, b) => Number(troubled(b.list)) - Number(troubled(a.list)) || a.name.localeCompare(b.name, 'zh-CN'));
+    const count = (status) => rows.filter((row) => row.status === status).length;
+    const visible = SUMMARY_METRICS.map((metric) => rows.some((row) => row.values[SUMMARY_METRICS.indexOf(metric)] != null));
+    const maxScore = Math.max(1, ...rows.map((row) => row.values[0] || 0));
+    const cell = (row, index) => {
+      const metric = SUMMARY_METRICS[index], value = row.values[index];
+      if (value == null) return '<td class="num muted">—</td>';
+      if (metric.key === 'score') return `<td class="num"><span class="stabs-score"><span class="stabs-score-bar" aria-hidden="true"><i style="width:${Math.min(100, value / maxScore * 100).toFixed(0)}%"></i></span><span>${metric.format(value)}</span></span></td>`;
+      return `<td class="num">${metric.format(value)}</td>`;
+    };
+    const tableHtml = groupList.map(({ name, list }) => {
+      const failed = list.filter((row) => row.status === 'failed').length, flaky = list.filter((row) => row.status === 'flaky').length;
+      const open = Boolean(q || filter) || Boolean(failed || flaky);
+      return `<details class="stabs-group"${open ? ' open' : ''}><summary><code>${esc(name)}</code><span class="sub">${n(list.length)} 个用例${failed ? ` · <span class="bad-text">${n(failed)} 失败</span>` : ''}${flaky ? ` · ${n(flaky)} 重试通过` : ''}</span></summary>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="${esc(name)}"><table><thead><tr><th>用例</th><th>结果</th>${SUMMARY_METRICS.map((metric, index) => visible[index] ? `<th class="num">${esc(metric.label)}</th>` : '').join('')}</tr></thead>
+        <tbody>${list.map((row) => `<tr class="stabs-row ${esc(row.status)}"><td><div class="stabs-title">${row.name.tag ? `<span class="stabs-tag">${esc(row.name.tag)}</span>` : ''}<span class="stabs-name" title="${esc(row.name.title)}">${esc(row.name.title)}</span></div><div class="stabs-file"><code>${esc(row.name.file || row.name.raw)}</code>${row.name.describe ? ` · ${esc(row.name.describe)}` : ''}</div></td><td>${badge(SUMMARY_STATUS[row.status]?.[0] || row.status || '—', SUMMARY_STATUS[row.status]?.[1] || '')}</td>${SUMMARY_METRICS.map((metric, index) => visible[index] ? cell(row, index) : '').join('')}</tr>`).join('')}</tbody></table></div></details>`;
+    }).join('');
+    const filters = `<div class="filters stabs-filters"><div class="seg" role="group" aria-label="按结果筛选">${[['', '全部'], ['failed', '失败'], ['flaky', '重试通过'], ['passed', '通过']].map(([key, label]) => `<button type="button" class="${filter === key ? 'on' : ''}" data-stabs-filter="${key}">${label} <span class="num">${n(key ? count(key) : rows.length)}</span></button>`).join('')}</div><input type="search" data-stabs-q value="${esc(view.q)}" placeholder="搜索用例、spec 文件" aria-label="搜索用例"></div>`;
+    return `<div class="stabs">${sectionHead('用例执行表', '按层级分 Tab · 上半区趋势 · 下半区按 spec 文件分组，失败优先')}<div class="stabs-tabs" role="tablist" aria-label="用例执行表层级">${tabHtml}</div>${kpis}${source}${trend}${filters}${tableHtml || empty(rows.length ? '没有符合条件的用例' : '该层级没有用例')}</div>`;
+  }
+  function rerenderSummary() {
+    const box = document.getElementById('legacy-summary');
+    if (!box) return;
+    const d = lineSection(STATE.snap, 'tests')?.data;
+    const focus = document.activeElement, isSearch = focus?.matches?.('[data-stabs-q]');
+    const pos = isSearch ? focus.selectionStart : null;
+    box.innerHTML = summaryTables(d?.summary_tables ?? d?.executed, d?.summary_table_history);
+    if (isSearch) {
+      const again = box.querySelector('[data-stabs-q]');
+      again?.focus({ preventScroll: true });
+      if (again && pos != null) try { again.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // --- E2E quality board ------------------------------------------------------
+  // Same layout as the agent-CI-Infra dashboard E2E tab: a run selector with KPI tiles
+  // and a per-run trend, a failure panel, a case × run matrix and a run table. Runs are
+  // the e2e-results records of the current branch line; totals come from the record
+  // index, case outcomes from the lazily loaded step documents.
+  const UE2E_OUTCOME = { passed: 'pass', flaky: 'flaky', failed: 'fail', skipped: 'skipped' };
+  const UE2E_NAME = { pass: '通过', flaky: '重试通过', fail: '失败', skipped: '跳过' };
+  const UE2E_MARK = { pass: '✓', flaky: '↻', fail: '✕', skipped: '−' };
+  const UE2E_TONE = { pass: 'good', flaky: 'warn', fail: 'bad', skipped: 'skipped' };
+  const UE2E_RANK = { fail: 0, flaky: 1, skipped: 2, pass: 3 };
+  const UE2E_EVENT = { pull_request: 'PR', merge_group: '合并队列', schedule: '定时', workflow_dispatch: '手动', push: 'push' };
+  const ue2eNonPass = (outcome) => outcome === 'fail' || outcome === 'flaky';
+  const ue2eIsCurrent = (run, current) => String(run.record.artifact_id) === String(current.record.artifact_id);
+  const beijingParts = (iso) => {
+    const ts = Date.parse(iso || '');
+    if (!Number.isFinite(ts)) return { day: '', time: '' };
+    const shifted = new Date(ts + 8 * 3600000).toISOString();
+    return { day: shifted.slice(0, 10), time: shifted.slice(11, 16) };
+  };
+  const ue2eDelta = (curr, prev, { suffix = '', digits = 1 } = {}) => {
+    if (curr == null || prev == null || !Number.isFinite(Number(curr)) || !Number.isFinite(Number(prev))) return '';
+    const diff = Number(curr) - Number(prev);
+    if (Math.abs(diff) < (digits >= 2 ? 0.005 : 0.05)) return '<span class="ue2e-delta flat">较上次持平</span>';
+    const up = diff > 0;
+    return `<span class="ue2e-delta ${up ? 'good' : 'bad'}">${up ? '▲' : '▼'} ${up ? '+' : ''}${diff.toFixed(digits)}${esc(suffix)}</span>`;
+  };
+  function lineRunInfo() {
+    const data = lineSection(STATE.snap, 'ci')?.data, info = new Map();
+    const add = (run) => { if (run?.id != null) info.set(String(run.id), run); };
+    for (const lane of data?.lanes?.lanes || []) for (const day of lane.days || []) for (const run of day || []) add(run);
+    for (const run of data?.recent_runs || []) add(run);
+    return info;
+  }
+  function e2eRuns() {
+    const info = lineRunInfo();
+    return e2eRecords().map((record) => {
+      const totals = { tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
+      for (const report of record.reports || []) for (const key of Object.keys(totals)) totals[key] += Number(report.totals?.[key]) || 0;
+      const executed = totals.tests - totals.skipped, run = info.get(String(record.run_id));
+      // quality.json in the artifact: AI judge scores and checkpoints, absent until a run publishes them.
+      const quality = record.quality && typeof record.quality === 'object' ? record.quality : null;
+      const checkpoints = quality?.checkpoints || {};
+      return { record, totals, executed, quality, passRate: executed > 0 ? (totals.passed / executed) * 100 : null, ...beijingParts(record.created_at),
+        aiAvg: typeof quality?.ai?.avg === 'number' ? quality.ai.avg : null,
+        cpRate: Number(checkpoints.total) > 0 ? (Number(checkpoints.passed) / Number(checkpoints.total)) * 100 : null,
+        branch: record.branch || run?.branch || '', sha: record.sha || run?.sha || '', event: record.event || run?.event || '',
+        url: record.run_url || run?.url || '', durationS: run?.duration_s ?? null };
+    }).sort((a, b) => (Date.parse(b.record.created_at || '') - Date.parse(a.record.created_at || '')) || Number(b.record.artifact_id) - Number(a.record.artifact_id));
+  }
+  const e2eHasData = (r) => r && r.totals.tests > 0;
+  // Runs of the quality board: a branch line shows that branch's own runs (including its merge
+  // queue); pull-request head branches are gated per PR and are not runs of the line itself.
+  function e2eBoardModel() {
+    const view = STATE.uiE2eView, line = currentLine(STATE.snap), every = e2eRuns();
+    const all = line?.ref ? every.filter((r) => r.branch === line.ref || r.branch.startsWith(`gh-readonly-queue/${line.ref}/`)) : every;
+    const branches = [...new Set(all.map((r) => r.branch).filter(Boolean))];
+    const branchCounts = new Map();
+    for (const r of all) if (r.branch) branchCounts.set(r.branch, (branchCounts.get(r.branch) || 0) + 1);
+    view.branches = Array.isArray(view.branches) ? view.branches.filter((b) => branches.includes(b)) : [];
+    const selected = new Set(view.branches);
+    const branchRuns = selected.size ? all.filter((r) => selected.has(r.branch)) : all;
+    const days = [...new Set(branchRuns.map((r) => r.day))];
+    const range = Number(view.range) || 0;
+    const allowed = range > 0 ? new Set(days.slice(0, range)) : null;
+    const withCases = (run) => ({ ...run, cases: run && STATE.e2eSteps[e2eDataKey(run.record)] ? e2eRunCases(run.record) : null,
+      qualityCases: new Map((run?.quality?.cases || []).map((q) => [`${q.title}|${q.file || ''}`, q])) });
+    const desc = branchRuns.filter((r) => !allowed || allowed.has(r.day)).map(withCases);
+    if (view.runId && !branchRuns.some((r) => String(r.record.artifact_id) === String(view.runId))) view.runId = '';
+    const picked = view.runId ? branchRuns.find((r) => String(r.record.artifact_id) === String(view.runId)) : null;
+    const current = withCases(picked || desc.find(e2eHasData) || branchRuns.find(e2eHasData) || desc[0] || branchRuns[0]);
+    const idx = desc.findIndex((r) => ue2eIsCurrent(r, current));
+    const prev = (idx >= 0 ? desc.slice(idx + 1) : []).find(e2eHasData) || null;
+    const diff = e2eAnalyze(current, prev, desc);
+    diff.prev = prev;
+    return { line, every, all, branches, branchCounts, branchRuns, days, desc, current, prev, diff,
+      loading: desc.filter((r) => STATE.e2eLoading.has(e2eDataKey(r.record))).length,
+      unreadable: desc.filter((r) => STATE.e2eErrors.has(e2eDataKey(r.record))).length };
+  }
+  // Slice names drawn as columns of the case matrix.
+  function e2eBoardSlices() {
+    const names = new Set();
+    for (const run of e2eBoardModel().desc.slice(0, 14)) {
+      for (const slice of STATE.e2eSteps[e2eDataKey(run.record)]?.slices || []) if (typeof slice?.slice === 'string') names.add(slice.slice);
+    }
+    return names;
+  }
+  function e2eRunCases(record) {
+    const cases = new Map();
+    for (const slice of STATE.e2eSteps[e2eDataKey(record)]?.slices || []) {
+      if (typeof slice?.slice !== 'string' || !Array.isArray(slice.cases)) continue;
+      for (const c of slice.cases) {
+        if (!c || typeof c.title !== 'string' || !E2E_ORDER.includes(c.status)) continue;
+        const outcome = UE2E_OUTCOME[c.status], file = typeof c.file === 'string' ? c.file : '';
+        // Lines move as specs are edited: slice + file + title identify a case, as in the timeline.
+        const key = JSON.stringify([slice.slice, file, c.title]);
+        // A case may run under several projects; its worst outcome stands for the run.
+        if (cases.has(key) && UE2E_RANK[outcome] >= UE2E_RANK[cases.get(key).outcome]) continue;
+        cases.set(key, { key, slice: slice.slice, file, title: c.title, outcome, durationMs: c.duration_ms, attempts: c.attempts, project: c.project || '',
+          error: c.error || '', steps: Array.isArray(c.steps) ? c.steps : [], html: c.html, record });
+      }
+    }
+    return [...cases.values()].sort((a, b) => a.slice.localeCompare(b.slice) || a.file.localeCompare(b.file) || a.title.localeCompare(b.title, 'zh-CN'));
+  }
+  function e2eCaseViewer(record, slice, key, html) {
+    const href = caseHTMLPath({ html }, record, slice);
+    return href ? `./e2e-report.html?${new URLSearchParams({ src: href.slice(2), line: currentLine(STATE.snap).key, case: key })}` : '';
+  }
+  function e2eStepStats(steps) {
+    const failed = [];
+    const walk = (rows, depth) => { for (const s of rows || []) { if (s?.status === 'failed') failed.push(s.title || '未命名步骤'); else if (depth < 2) walk(s?.steps, depth + 1); } };
+    walk(steps, 0);
+    const list = Array.isArray(steps) ? steps : [];
+    return { total: list.length, passed: list.filter((s) => s?.status !== 'failed').length, failed };
+  }
+  function e2eAnalyze(current, prev, runsDesc) {
+    const prevMap = new Map((prev?.cases || []).map((c) => [c.key, c.outcome]));
+    const regressed = [], recovered = [], persistent = [];
+    for (const c of current?.cases || []) {
+      if (!prevMap.has(c.key)) continue;
+      const before = prevMap.get(c.key);
+      if (before === 'pass' && ue2eNonPass(c.outcome)) regressed.push(c);
+      else if (ue2eNonPass(before) && c.outcome === 'pass') recovered.push(c);
+      else if (ue2eNonPass(before) && ue2eNonPass(c.outcome)) persistent.push(c);
+    }
+    const streaks = new Map(), hotspots = new Map(), settled = new Set();
+    const currentKeys = new Set((current?.cases || []).map((c) => c.key));
+    const start = Math.max(0, runsDesc.findIndex((r) => current && ue2eIsCurrent(r, current)));
+    for (const run of runsDesc.slice(start)) {
+      for (const c of run.cases || []) {
+        const item = hotspots.get(c.key) || { ...c, runs: 0, pass: 0, fail: 0, flaky: 0, lastReason: '' };
+        item.runs += 1;
+        if (c.outcome === 'pass') item.pass += 1;
+        else if (c.outcome === 'flaky') item.flaky += 1;
+        else if (c.outcome === 'fail') item.fail += 1;
+        if (!item.lastReason && ue2eNonPass(c.outcome)) item.lastReason = c.error || e2eStepStats(c.steps).failed.join('；');
+        hotspots.set(c.key, item);
+        if (!currentKeys.has(c.key) || settled.has(c.key)) continue;
+        if (ue2eNonPass(c.outcome)) streaks.set(c.key, (streaks.get(c.key) || 0) + 1);
+        else settled.add(c.key);
+      }
+    }
+    const ranked = [...hotspots.values()].filter((h) => ue2eNonPass(h.outcome) || h.fail + h.flaky > 0)
+      .map((h) => ({ ...h, nonPass: h.fail + h.flaky, nonPassRate: h.runs ? ((h.fail + h.flaky) / h.runs) * 100 : 0 }))
+      .sort((a, b) => b.nonPass - a.nonPass || b.nonPassRate - a.nonPassRate || a.title.localeCompare(b.title));
+    return { regressed, recovered, persistent, streaks, ranked, regressedIds: new Set(regressed.map((c) => c.key)), recoveredIds: new Set(recovered.map((c) => c.key)) };
+  }
+  function ue2eClusterLayout(runsAsc, L, plotW) {
+    // Group consecutive runs by Beijing day so same-day runs cluster inside one day band.
+    const groups = [];
+    runsAsc.forEach((r, idx) => {
+      const day = r.day || `run-${idx}`, last = groups[groups.length - 1];
+      if (last && last.day === day) last.indices.push(idx); else groups.push({ day, indices: [idx] });
+    });
+    const numDays = Math.max(groups.length, 1), totalRuns = runsAsc.length;
+    const intraSteps = Math.max(0, totalRuns - numDays), interGaps = Math.max(0, numDays - 1);
+    const rawUnit = plotW / Math.max(1, intraSteps + interGaps * 3.2 + 2.4);
+    const intraStep = Math.max(12, Math.min(34, rawUnit));
+    const barW = Math.min(24, Math.max(7, intraStep * 0.68));
+    const padHalf = Math.max(barW * 0.65, intraStep * 0.55);
+    const groupWidths = groups.map((g) => (g.indices.length - 1) * intraStep + padHalf * 2);
+    const sumGroupW = groupWidths.reduce((s, w) => s + w, 0);
+    const availInter = Math.max(0, plotW - sumGroupW);
+    const outerMargin = numDays === 1 ? availInter / 2 : Math.min(Math.max(18, availInter / (numDays * 2)), availInter * 0.34);
+    const interGap = interGaps > 0 ? Math.max(6, (availInter - outerMargin * 2) / interGaps) : 0;
+    const rawTotal = sumGroupW + outerMargin * 2 + interGap * interGaps;
+    const scale = rawTotal > plotW && rawTotal > 0 ? plotW / rawTotal : 1;
+    const xs = new Array(totalRuns).fill(L + plotW / 2), hitRanges = new Array(totalRuns), dayBands = [];
+    let cursor = L + outerMargin * scale;
+    groups.forEach((g) => {
+      const gw = ((g.indices.length - 1) * intraStep + padHalf * 2) * scale;
+      const xStart = cursor, xEnd = cursor + gw, stepPx = intraStep * scale, firstX = xStart + padHalf * scale;
+      g.indices.forEach((idx, j) => {
+        const cx = firstX + j * stepPx;
+        xs[idx] = cx;
+        const leftEdge = j === 0 ? xStart : cx - stepPx / 2;
+        const rightEdge = j === g.indices.length - 1 ? xEnd : cx + stepPx / 2;
+        hitRanges[idx] = [leftEdge, Math.max(4, rightEdge - leftEdge)];
+      });
+      dayBands.push({ day: g.day, indices: g.indices, xStart, xEnd, xCenter: (xStart + xEnd) / 2, width: gw, count: g.indices.length });
+      cursor = xEnd + interGap * scale;
+    });
+    return { xs, hitRanges, dayBands, barW: barW * scale, intraStep: intraStep * scale };
+  }
+  function ue2eXAxis(dayBands, H) {
+    const labelStep = dayBands.length > 10 ? Math.ceil(dayBands.length / 7) : 1;
+    return dayBands.map((band, idx) => {
+      if (idx !== 0 && idx !== dayBands.length - 1 && idx % labelStep !== 0) return '';
+      const md = band.day ? band.day.slice(5).replace('-', '/') : '', x = band.xCenter.toFixed(1);
+      return band.count > 1
+        ? `<text class="ue2e-axis-txt" x="${x}" y="${H - 21}" text-anchor="middle">${esc(md)}<tspan class="ue2e-axis-sub" x="${x}" dy="12">${band.count}次</tspan></text>`
+        : `<text class="ue2e-axis-txt" x="${x}" y="${H - 16}" text-anchor="middle">${esc(md)}</text>`;
+    }).join('');
+  }
+  const ue2eDayBandsSvg = (dayBands, T, plotH) => dayBands.filter((b) => b.count > 1)
+    .map((b) => `<rect class="ue2e-day-band" x="${b.xStart.toFixed(1)}" y="${T}" width="${b.width.toFixed(1)}" height="${plotH}" rx="6"/><line class="ue2e-day-bracket" x1="${(b.xStart + 3).toFixed(1)}" y1="${T + plotH + 4}" x2="${(b.xEnd - 3).toFixed(1)}" y2="${T + plotH + 4}"/>`)
+    .join('');
+  const ue2eActiveSlot = (runsAsc, current, hitRanges, T, plotH) => (current ? runsAsc.map((r, i) => {
+    if (!ue2eIsCurrent(r, current)) return '';
+    const [hx, hw] = hitRanges[i];
+    return `<rect class="ue2e-slot-active" x="${hx.toFixed(1)}" y="${T}" width="${hw.toFixed(1)}" height="${plotH}" rx="4"/>`;
+  }).join('') : '');
+  function ue2ePassTrendChart(runsAsc, current) {
+    if (!runsAsc.length) return empty('还没有运行趋势数据');
+    const W = 640, H = 246, L = 44, R = 16, T = 18, B = 42;
+    const plotW = W - L - R, plotH = H - T - B, count = runsAsc.length;
+    const { xs, hitRanges, dayBands, barW, intraStep } = ue2eClusterLayout(runsAsc, L, plotW);
+    const yPct = (v) => T + ((100 - Math.max(0, Math.min(100, v))) / 100) * plotH;
+    const maxCases = Math.max(...runsAsc.map((r) => Math.max(r.totals.tests, r.executed)), 1);
+    const grid = [0, 25, 50, 75, 100].map((v) => {
+      const y = yPct(v).toFixed(1);
+      return `<line class="ue2e-grid" x1="${L}" y1="${y}" x2="${W - R}" y2="${y}"/><text class="ue2e-axis-txt" x="${L - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${v}%</text>`;
+    }).join('');
+    const bands = ue2eDayBandsSvg(dayBands, T, plotH);
+    const activeSlot = ue2eActiveSlot(runsAsc, current, hitRanges, T, plotH);
+    const bars = runsAsc.map((r, i) => {
+      const x0 = (xs[i] - barW / 2).toFixed(1);
+      const pass = r.totals.passed, flaky = r.totals.flaky, fail = r.totals.failed;
+      if (!pass && !flaky && !fail) return `<rect class="ue2e-bar-empty" x="${x0}" y="${(T + plotH - 8).toFixed(1)}" width="${barW.toFixed(1)}" height="8" rx="2"/>`;
+      let cursor = T + plotH;
+      return [['ue2e-bar-pass', pass], ['ue2e-bar-flaky', flaky], ['ue2e-bar-fail', fail]].map(([cls, value]) => {
+        const h = (value / maxCases) * plotH;
+        if (h <= 0) return '';
+        cursor -= h;
+        return `<rect class="${cls}" x="${x0}" y="${cursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2"/>`;
+      }).join('');
+    }).join('');
+    let line = '', started = false, prevRate = null;
+    const dots = [], hits = [];
+    runsAsc.forEach((r, i) => {
+      const cx = xs[i], [hx, hw] = hitRanges[i], rate = r.passRate;
+      const sameDay = dayBands.find((b) => b.indices.includes(i));
+      const delta = rate != null && prevRate != null ? `（较上次 ${rate - prevRate >= 0 ? '+' : ''}${(rate - prevRate).toFixed(1)}%）` : '';
+      const dropped = rate != null && prevRate != null && (prevRate - rate) >= 5;
+      const tipText = [
+        `${r.day}${r.time ? ` ${r.time}` : ''}${r.branch ? ` · ${r.branch}` : ''}`,
+        rate != null ? `严格通过率：${rate.toFixed(1)}%${delta}` : '无有效用例执行数据',
+        `PASS ${r.totals.passed} · FLAKY ${r.totals.flaky} · FAIL ${r.totals.failed}（共 ${r.executed}/${r.totals.tests}，跳过 ${r.totals.skipped}）`,
+        `run #${r.record.run_id}${sameDay && sameDay.count > 1 ? `（当日第 ${sameDay.indices.indexOf(i) + 1}/${sameDay.count} 次）` : ''} · 点击切换查看该次`,
+      ].join('\n');
+      if (rate != null) {
+        const cy = yPct(rate);
+        line += `${started ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+        started = true;
+        if (dropped) dots.push(`<circle class="ue2e-dot-reg-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8"/>`);
+        dots.push(`<circle class="ue2e-dot-rate${dropped ? ' regressed' : ''}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2"/>`);
+        if ((intraStep >= 26 && count <= 12) || i === count - 1 || dropped) {
+          dots.push(`<text class="ue2e-val-lbl${dropped ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 9).toFixed(1)}" text-anchor="middle">${rate.toFixed(0)}%</text>`);
+        }
+        prevRate = rate;
+      } else started = false;
+      hits.push(`<rect class="ue2e-hit" data-ue2e-pick-run="${esc(r.record.artifact_id)}" x="${hx.toFixed(1)}" y="${T}" width="${hw.toFixed(1)}" height="${plotH}"${tip(tipText)}><title>${esc(tipText)}</title></rect>`);
+    });
+    const axis = ue2eXAxis(dayBands, H);
+    const singleNote = count === 1 ? `<text class="ue2e-single-note" x="${W / 2}" y="${H - 30}" text-anchor="middle">首个运行记录，累计多次后将连成趋势曲线</text>` : '';
+    return `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="按次 E2E 严格通过率与结果分布趋势">${grid}${bands}${activeSlot}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${bars}${line ? `<path class="ue2e-line-rate" d="${line}"/>` : ''}${dots.join('')}${axis}${singleNote}${hits.join('')}</svg></div>
+      <div class="legend ue2e-legend"><span><i style="background:var(--good)"></i>PASS 首次通过</span><span><i style="background:var(--warning)"></i>FLAKY 重试后通过</span><span><i style="background:var(--critical)"></i>FAIL 失败 / 超时</span><span><i style="background:var(--s1)"></i>严格通过率 %（红圈 = 单次较上次退化 ≥ 5%）</span></div>`;
+  }
+  function ue2eScoreTrendChart(runsAsc, current) {
+    if (!runsAsc.some((r) => r.aiAvg != null || r.cpRate != null)) {
+      return `<div class="empty">还没有 AI 评分或检查点数据。e2e-results 产物内附带 <code>quality.json</code>（逐用例 <code>cases[].score / checkpoints</code> 或运行级 <code>ai.avg / checkpoints</code>）后，采集会自动汇总并在本图绘制。</div>`;
+    }
+    const W = 640, H = 246, L = 42, R = 44, T = 18, B = 42;
+    const plotW = W - L - R, plotH = H - T - B, count = runsAsc.length;
+    const { xs, hitRanges, dayBands, intraStep } = ue2eClusterLayout(runsAsc, L, plotW);
+    const yScore = (v) => T + ((10 - Math.max(0, Math.min(10, v))) / 10) * plotH;
+    const yCp = (v) => T + ((100 - Math.max(0, Math.min(100, v))) / 100) * plotH;
+    const grid = [0, 2.5, 5, 7.5, 10].map((v, idx) => {
+      const y = yScore(v).toFixed(1);
+      return `<line class="ue2e-grid" x1="${L}" y1="${y}" x2="${W - R}" y2="${y}"/><text class="ue2e-axis-txt ue2e-y-left" x="${L - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${v % 1 ? v.toFixed(1) : v}</text><text class="ue2e-axis-txt ue2e-y-right" x="${W - R + 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="start">${idx * 25}%</text>`;
+    }).join('');
+    let aiLine = '', cpLine = '', cpStarted = false, prevAi = null, prevCp = null;
+    const aiPts = [], dots = [], hits = [];
+    runsAsc.forEach((r, i) => {
+      const cx = xs[i], [hx, hw] = hitRanges[i], ai = r.aiAvg, cp = r.cpRate;
+      const sameDay = dayBands.find((b) => b.indices.includes(i));
+      // A drop of half a point or more against the previous scored run is a regression.
+      const aiDrop = ai != null && prevAi != null && (prevAi - ai) >= 0.5;
+      const tipText = [
+        `${r.day}${r.time ? ` ${r.time}` : ''}${r.branch ? ` · ${r.branch}` : ''}`,
+        ai != null ? `AI 综合均分：${ai.toFixed(2)} / 10（${r.quality.ai.scored}/${r.quality.ai.total} 个用例有评分）${prevAi != null ? `（较上次 ${ai - prevAi >= 0 ? '+' : ''}${(ai - prevAi).toFixed(2)}）` : ''}` : 'AI 均分：—',
+        cp != null ? `检查点通过率：${cp.toFixed(1)}%（${r.quality.checkpoints.passed}/${r.quality.checkpoints.total}）${prevCp != null ? `（较上次 ${cp - prevCp >= 0 ? '+' : ''}${(cp - prevCp).toFixed(1)}%）` : ''}` : '检查点：—',
+        `run #${r.record.run_id}${sameDay && sameDay.count > 1 ? `（当日第 ${sameDay.indices.indexOf(i) + 1}/${sameDay.count} 次）` : ''} · 点击切换查看该次`,
+      ].join('\n');
+      if (cp != null) {
+        const cy = yCp(cp);
+        cpLine += `${cpStarted ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+        cpStarted = true;
+        dots.push(`<circle class="ue2e-dot-cp" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.4"/>`);
+        prevCp = cp;
+      } else cpStarted = false;
+      if (ai != null) {
+        const cy = yScore(ai);
+        aiLine += `${aiPts.length ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+        aiPts.push([cx, cy]);
+        if (aiDrop) dots.push(`<circle class="ue2e-dot-reg-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7.5"/>`);
+        dots.push(`<circle class="ue2e-dot-ai${aiDrop ? ' regressed' : ''}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2"/>`);
+        if ((intraStep >= 26 && count <= 12) || i === count - 1 || aiDrop) dots.push(`<text class="ue2e-val-lbl${aiDrop ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 9).toFixed(1)}" text-anchor="middle">${ai.toFixed(1)}</text>`);
+        prevAi = ai;
+      }
+      hits.push(`<rect class="ue2e-hit" data-ue2e-pick-run="${esc(r.record.artifact_id)}" x="${hx.toFixed(1)}" y="${T}" width="${hw.toFixed(1)}" height="${plotH}"${tip(tipText)}><title>${esc(tipText)}</title></rect>`);
+    });
+    const baseY = (T + plotH).toFixed(1);
+    const area = aiPts.length > 1 ? `${aiPts.map(([x, y], idx) => `${idx ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')} L${aiPts[aiPts.length - 1][0].toFixed(1)},${baseY} L${aiPts[0][0].toFixed(1)},${baseY} Z` : '';
+    return `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="按次 AI 综合均分与检查点通过率趋势">${grid}${ue2eDayBandsSvg(dayBands, T, plotH)}${ue2eActiveSlot(runsAsc, current, hitRanges, T, plotH)}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${area ? `<path class="ue2e-area-ai" d="${area}"/>` : ''}${cpLine ? `<path class="ue2e-line-cp" d="${cpLine}"/>` : ''}${aiLine ? `<path class="ue2e-line-ai" d="${aiLine}"/>` : ''}${dots.join('')}${ue2eXAxis(dayBands, H)}${hits.join('')}</svg></div>
+      <div class="legend ue2e-legend"><span><i style="background:var(--s1)"></i>AI 综合均分（左轴 0–10，红圈 = 单次较上次下降 ≥ 0.5）</span><span><i style="background:var(--s3)"></i>检查点通过率（右轴 0–100%）</span></div>`;
+  }
+  function ue2eIssuesPanel(current, diff, loading) {
+    const view = STATE.uiE2eView, cases = current?.cases;
+    const slices = new Map();
+    for (const c of cases || []) {
+      const b = slices.get(c.slice) || { slice: c.slice, total: 0, pass: 0, fail: 0, flaky: 0 };
+      b.total += 1;
+      if (c.outcome === 'pass') b.pass += 1; else if (c.outcome === 'fail') b.fail += 1; else if (c.outcome === 'flaky') b.flaky += 1;
+      slices.set(c.slice, b);
+    }
+    const summary = [...slices.values()].sort((a, b) => (b.fail + b.flaky) - (a.fail + a.flaky) || a.slice.localeCompare(b.slice));
+    const catBar = summary.length ? `<div class="ue2e-cat-strip" role="group" aria-label="按 Playwright slice 筛选">${summary.map((s) => {
+      const active = view.category === s.slice, tone = s.fail ? 'bad' : s.flaky ? 'warn' : 'good';
+      return `<button type="button" class="ue2e-cat-chip ${tone}${active ? ' active' : ''}" data-ue2e-cat-pick="${esc(s.slice)}" aria-pressed="${active}"><code>${esc(s.slice)}</code><strong>${s.pass}/${s.total}</strong></button>`;
+    }).join('')}${view.category ? '<button type="button" class="btn small" data-ue2e-cat-pick="">清除 slice 筛选</button>' : ''}</div>` : '';
+    const changeStrip = diff.prev ? `<div class="ue2e-changes">
+        <span class="ue2e-change-pill ${diff.regressed.length ? 'bad' : 'muted'}">较上次新增退化 <b>${n(diff.regressed.length)}</b></span>
+        <span class="ue2e-change-pill ${diff.persistent.length ? 'warn' : 'muted'}">持续异常 <b>${n(diff.persistent.length)}</b></span>
+        <span class="ue2e-change-pill ${diff.recovered.length ? 'good' : 'muted'}">本次恢复 <b>${n(diff.recovered.length)}</b></span>
+        ${diff.regressed.length ? `<span class="ue2e-change-names bad-text">退化：${diff.regressed.slice(0, 6).map((c) => esc(c.title)).join('、')}${diff.regressed.length > 6 ? ' 等' : ''}</span>` : ''}
+        ${diff.recovered.length ? `<span class="ue2e-change-names good-text">恢复：${diff.recovered.slice(0, 6).map((c) => esc(c.title)).join('、')}${diff.recovered.length > 6 ? ' 等' : ''}</span>` : ''}
+      </div>` : '';
+    const renderList = (rows, kind) => {
+      const flaky = kind === 'flaky';
+      return `<div class="ue2e-issue-list">${rows.map((c) => {
+        const streak = diff.streaks.get(c.key) || 0, isReg = diff.regressedIds.has(c.key), steps = e2eStepStats(c.steps);
+        const viewer = e2eCaseViewer(current.record, c.slice, c.key, c.html);
+        const q = current.qualityCases?.get(`${c.title}|${c.file}`);
+        const failedNames = [...steps.failed, ...(q?.failed_checkpoints || [])];
+        const chips = failedNames.length ? `<div class="ue2e-issue-cps">${failedNames.slice(0, 6).map((s) => `<span class="ue2e-cp-chip">${esc(s)}</span>`).join('')}</div>` : '';
+        const detail = c.error || (flaky ? '首次执行失败，重试后通过；详见执行记录' : (steps.failed.length ? '' : '用例执行失败，详见执行记录'));
+        return `<article class="ue2e-issue-card ${flaky ? 'flaky' : 'fail'}">
+          <div class="ue2e-issue-top">
+            <div class="ue2e-issue-title">${badge(flaky ? 'FLAKY' : 'FAIL', flaky ? 'warn' : 'bad')}${isReg ? badge('本次新增退化', 'bad') : streak >= 2 ? badge(`连续 ${streak} 次异常`, 'warn') : ''}<strong>${esc(c.title)}</strong><code>${esc(c.file)}</code></div>
+            <div class="ue2e-issue-meta">${q?.score != null ? `<span class="ue2e-tag">AI ${q.score}${q.verdict ? ` · ${esc(q.verdict)}` : ''}</span>` : ''}<span class="ue2e-tag">${esc(c.slice)}</span><span>步骤 ${steps.passed}/${steps.total}</span><span>${esc(msText(c.durationMs))}</span>${c.project ? `<code>${esc(c.project)}</code>` : ''}${viewer ? `<a class="btn small" href="${esc(viewer)}" target="_blank" rel="noopener">执行记录 ↗</a>` : ''}</div>
+          </div>${chips}${detail ? `<p class="ue2e-issue-detail">${esc(detail)}</p>` : ''}</article>`;
+      }).join('')}</div>`;
+    };
+    let body = catBar + changeStrip;
+    const failed = (cases || []).filter((c) => c.outcome === 'fail'), flaky = (cases || []).filter((c) => c.outcome === 'flaky');
+    if (!cases) {
+      body += `<div class="muted" role="status">${loading ? '正在读取本次运行的执行记录…' : '该次运行的执行记录暂不可读取，无法列出逐用例结果。'}</div>`;
+    } else if (!failed.length && !flaky.length) {
+      body += cases.length
+        ? `<div class="ue2e-all-pass"><strong>✓ 全部 ${n(cases.length)} 个用例通过</strong><span>失败 0 · 重试通过 0 · 跳过 ${n((cases || []).filter((c) => c.outcome === 'skipped').length)}</span></div>`
+        : empty('该次运行没有产生逐用例结果，请查看 GitHub Actions 日志。');
+    } else {
+      if (failed.length) body += `<div class="ue2e-issue-group"><h4>失败用例 · FAIL <span class="sub">${n(failed.length)} 个（优先排查产品或回归缺陷）</span></h4>${renderList(failed, 'fail')}</div>`;
+      if (flaky.length) body += `<div class="ue2e-issue-group"><h4>重试后通过 · FLAKY <span class="sub">${n(flaky.length)} 个（首次失败、重试通过，与失败分开统计）</span></h4>${renderList(flaky, 'flaky')}</div>`;
+    }
+    if (diff.ranked.length) {
+      body += `<details class="ue2e-hotspots"><summary>窗口内高频异常用例排行 <span class="sub">共 ${n(diff.ranked.length)} 个用例出现过失败或重试</span></summary>${table('t-ue2e-hotspots', [
+        { key: 'title', label: '用例', render: (h) => `<strong>${esc(h.title)}</strong> <code class="muted">${esc(h.file)}</code>` },
+        { key: 'slice', label: 'Slice', render: (h) => `<span class="ue2e-tag">${esc(h.slice)}</span>` },
+        { key: 'nonPassRate', label: '异常率', num: true, render: (h) => `${ratioBar(h.nonPassRate, h.nonPassRate >= 50 ? 'bad' : 'warn')}${pct(h.nonPassRate)}` },
+        { key: 'fail', label: 'FAIL 次数', num: true, render: (h) => (h.fail ? `<span class="bad-text">${n(h.fail)}</span>` : '0') },
+        { key: 'flaky', label: 'FLAKY 次数', num: true },
+        { key: 'runs', label: '窗口运行', num: true },
+        { key: 'lastReason', label: '最近异常摘要', sortable: false, render: (h) => `<span class="muted">${esc(h.lastReason || '—')}</span>` },
+      ], diff.ranked.slice(0, 15), { defaultSort: { key: 'nonPassRate', dir: 'desc' } })}</details>`;
+    }
+    return `<div id="ui-e2e-issues" class="card ue2e-issues-card"><h3>当前问题与回退聚焦 <span class="sub">按「失败」与「重试通过」分列 · 自动识别新增退化与连续失败</span></h3>${body}</div>`;
+  }
+  function ue2eMatrix(current, columns, diff, loading) {
+    const view = STATE.uiE2eView;
+    const byRun = new Map(columns.map((run) => [run, new Map((run.cases || []).map((c) => [c.key, c]))]));
+    const catalog = new Map();
+    for (const run of columns) for (const c of run.cases || []) if (!catalog.has(c.key)) catalog.set(c.key, c);
+    const curMap = byRun.get(columns.find((run) => ue2eIsCurrent(run, current))) || new Map();
+    const items = [...catalog.values()];
+    const count = (test) => items.filter((item) => test(curMap.get(item.key)?.outcome)).length;
+    const failCnt = count((o) => o === 'fail'), flakyCnt = count((o) => o === 'flaky');
+    const changedCnt = items.filter((item) => diff.regressedIds.has(item.key) || diff.recoveredIds.has(item.key)).length;
+    const slices = [...new Set(items.map((c) => c.slice))].sort();
+    const q = (view.q || '').trim().toLowerCase();
+    const filtered = items.filter((item) => {
+      const cur = curMap.get(item.key);
+      if (view.filter === 'fail' && cur?.outcome !== 'fail') return false;
+      if (view.filter === 'flaky' && cur?.outcome !== 'flaky') return false;
+      if (view.filter === 'changed' && !diff.regressedIds.has(item.key) && !diff.recoveredIds.has(item.key)) return false;
+      if (view.category && item.slice !== view.category) return false;
+      if (q && !`${item.title} ${item.file} ${item.slice} ${cur?.error || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    // Current failures and retries first so problems never hide at the bottom.
+    filtered.sort((a, b) => (UE2E_RANK[curMap.get(a.key)?.outcome] ?? 4) - (UE2E_RANK[curMap.get(b.key)?.outcome] ?? 4) || a.slice.localeCompare(b.slice) || a.file.localeCompare(b.file) || a.title.localeCompare(b.title, 'zh-CN'));
+    const toolbar = `<div class="ue2e-matrix-bar">
+      <div class="seg" role="group" aria-label="按当前结果筛选">
+        <button type="button" class="${view.filter === 'all' ? 'on' : ''}" data-ue2e-filter="all">全部 (${n(items.length)})</button>
+        <button type="button" class="${view.filter === 'fail' ? 'on' : ''}" data-ue2e-filter="fail">仅失败 FAIL (${n(failCnt)})</button>
+        <button type="button" class="${view.filter === 'flaky' ? 'on' : ''}" data-ue2e-filter="flaky">仅重试 FLAKY (${n(flakyCnt)})</button>
+        <button type="button" class="${view.filter === 'changed' ? 'on' : ''}" data-ue2e-filter="changed">有变化 (${n(changedCnt)})</button>
+      </div>
+      <select data-ue2e-category aria-label="按 Playwright slice 筛选"><option value="">全部 slice</option>${slices.map((slice) => `<option value="${esc(slice)}"${view.category === slice ? ' selected' : ''}>${esc(slice)}</option>`).join('')}</select>
+      <input type="search" data-ue2e-q value="${esc(view.q || '')}" placeholder="搜索用例 / 文件 / slice / 错误" aria-label="搜索 E2E 用例">
+    </div>`;
+    const sub = `显示 ${n(filtered.length)} / ${n(items.length)} 用例 · 最近 ${n(columns.length)} 次（按次倒序）· 失败与重试置顶 · 单元格数字为 AI 评分，无评分时为耗时`;
+    if (!filtered.length) {
+      return `<div id="ui-e2e-matrix" class="card ue2e-matrix-card"><h3>用例 × 逐次运行状态矩阵 <span class="sub">${sub}</span></h3>${toolbar}${loading ? '<div class="muted" role="status">正在读取执行记录…</div>' : empty('当前筛选条件下没有匹配的用例')}</div>`;
+    }
+    const head = columns.map((run) => {
+      const timeTag = run.time ? `<small class="ue2e-day-time">${esc(run.time)}</small>` : '';
+      return `<th class="ue2e-day-col${ue2eIsCurrent(run, current) ? ' current' : ''}"><span>${esc((run.day || '').slice(5).replace('-', '/'))}</span>${timeTag}<small>${run.executed ? `${run.totals.passed}/${run.executed}` : run.cases ? '无数据' : '读取中'}</small></th>`;
+    }).join('');
+    const rows = filtered.map((item) => {
+      const streak = diff.streaks.get(item.key) || 0, isReg = diff.regressedIds.has(item.key), isRec = diff.recoveredIds.has(item.key);
+      let winPass = 0, winRun = 0;
+      const cells = columns.map((run) => {
+        const c = byRun.get(run).get(item.key);
+        if (!c) return '<td class="ue2e-cell empty"><span class="muted">·</span></td>';
+        winRun += 1;
+        if (c.outcome === 'pass') winPass += 1;
+        const steps = e2eStepStats(c.steps), href = e2eCaseViewer(run.record, c.slice, c.key, c.html);
+        const q = run.qualityCases?.get(`${c.title}|${c.file}`);
+        const detail = [
+          `${run.day}${run.time ? ` ${run.time}` : ''} · ${c.title} (${c.file})`,
+          `结果：${UE2E_NAME[c.outcome]} · 耗时 ${msText(c.durationMs)}${c.attempts > 1 ? ` · ${c.attempts} 次尝试` : ''}${c.project ? ` · ${c.project}` : ''}`,
+          q?.score != null ? `AI 评分：${q.score} / 10${q.verdict ? ` · ${q.verdict}` : ''}` : '',
+          steps.total ? `步骤 ${steps.passed}/${steps.total}` : '',
+          c.error ? `错误：${c.error}` : '',
+          steps.failed.length ? `失败步骤：${steps.failed.join('；')}` : '',
+          q?.failed_checkpoints?.length ? `未通过检查点：${q.failed_checkpoints.join('；')}` : '',
+          href ? '点击打开执行记录' : '',
+        ].filter(Boolean).join('\n');
+        const inner = `<span class="ue2e-mark ${UE2E_TONE[c.outcome]}">${UE2E_MARK[c.outcome]}</span>${q?.score != null ? `<small class="ue2e-ai" title="AI 评分">${q.score}</small>` : (c.outcome !== 'skipped' && c.durationMs != null ? `<small>${esc(msText(c.durationMs))}</small>` : '')}`;
+        return `<td class="ue2e-cell ${c.outcome}">${href
+          ? `<a class="ue2e-cell-link" href="${esc(href)}" target="_blank" rel="noopener"${tip(detail)} aria-label="${esc(detail)}">${inner}</a>`
+          : `<span class="ue2e-cell-link" tabindex="0"${tip(detail)} aria-label="${esc(detail)}">${inner}</span>`}</td>`;
+      }).join('');
+      const flags = `${isReg ? ` ${badge('退化', 'bad')}` : ''}${isRec ? ` ${badge('恢复', 'good')}` : ''}${!isReg && streak >= 2 ? ` ${badge(`连败${streak}次`, 'warn')}` : ''}`;
+      return `<tr><th scope="row" class="ue2e-sc-col"><div class="ue2e-sc-name">${esc(item.title)}${flags}</div><div class="ue2e-sc-meta"><code>${esc(item.file)}</code> · <span class="ue2e-tag">${esc(item.slice)}</span>${winRun ? ` · <span class="muted">${Math.round((winPass / winRun) * 100)}% (${winPass}/${winRun})</span>` : ''}</div></th>${cells}</tr>`;
+    }).join('');
+    return `<div id="ui-e2e-matrix" class="card ue2e-matrix-card"><h3>用例 × 逐次运行状态矩阵 <span class="sub">${sub}</span></h3>${toolbar}<div class="table-wrap ue2e-matrix-wrap"><table class="ue2e-matrix-table"><thead><tr><th class="ue2e-sc-col">用例 / 文件 / slice / 窗口通过率</th>${head}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  }
+  function ue2eRunsTable(desc, current) {
+    return `<div class="card" id="ui-e2e-runs"><h3>逐次运行概览 <span class="sub">Asia/Shanghai · 同日多次按时间倒序逐条展示，不按日平均</span></h3>${table('t-ue2e-runs', [
+      { key: 'time', label: '时间', render: (r) => `<span class="nowrap">${esc(r.day)}${r.time ? ` <span class="muted">${esc(r.time)}</span>` : ''}${ue2eIsCurrent(r, current) ? ` ${badge('当前', 'info')}` : ''}</span>`, sort: (r) => Date.parse(r.record.created_at) || 0 },
+      { key: 'branch', label: '分支 / 提交', render: (r) => `<span class="nowrap"><code>${esc(r.branch || '—')}</code>${r.sha ? ` <span class="muted">${esc(r.sha.slice(0, 7))}</span>` : ''}</span>` },
+      { key: 'event', label: '触发', sortable: false, render: (r) => esc(UE2E_EVENT[r.event] || r.event || '—') },
+      { key: 'run', label: '运行', sortable: false, render: (r) => (r.url ? link(r.url, `#${esc(r.record.run_id)}`) : `#${esc(r.record.run_id)}`) },
+      { key: 'passRate', label: '严格通过率', num: true, render: (r) => (r.passRate == null ? '—' : `${ratioBar(r.passRate, r.passRate === 100 ? 'good' : r.passRate >= 80 ? 'warn' : 'bad')}${pct(r.passRate)}`), sort: (r) => r.passRate ?? -1 },
+      { key: 'counts', label: 'PASS / FLAKY / FAIL', num: true, sortable: false, render: (r) => `<span class="nowrap"><span class="good-text">${n(r.totals.passed)}</span> / <span class="${r.totals.flaky ? 'ue2e-flaky-text' : 'muted'}">${n(r.totals.flaky)}</span> / <span class="${r.totals.failed ? 'bad-text' : 'muted'}">${n(r.totals.failed)}</span></span>` },
+      { key: 'skipped', label: '跳过', num: true, render: (r) => n(r.totals.skipped), sort: (r) => r.totals.skipped },
+      { key: 'tests', label: '用例', num: true, render: (r) => `${n(r.executed)}<small> / ${n(r.totals.tests)}</small>`, sort: (r) => r.executed },
+      { key: 'durationS', label: '测试耗时', num: true, render: (r) => (r.durationS == null ? '—' : dur(r.durationS)), sort: (r) => r.durationS ?? Infinity },
+    ], desc, { defaultSort: null })}</div>`;
+  }
+  // Counts-only tiles for boards that publish artifact totals but no per-case e2e records.
+  function testsInventoryTiles(d) {
+    const tree = d?.tree;
+    const ut = d?.executed?.find((e) => e.artifact.startsWith('ut'));
+    const e2e = d?.executed?.find((e) => e.layer === 'e2e' && !e.artifact.startsWith('real-e2e-results'));
+    return tiles([
+      { label: '测试文件（仓库树）', value: n(tree?.total), sub: tree ? `来源 ${esc(d.tree_source)}` : '文件树不可用' },
+      { label: '有测试的包', value: tree ? `${d.inventory.filter((p) => p.tested).length}<small>/ ${d.inventory.length}</small>` : '—', tone: d.inventory.some((p) => !p.tested) ? 'warn' : 'good' },
+      { label: 'CI 最近 UT 用例', value: n(ut?.totals?.tests), sub: ut?.totals ? `${n(ut.totals.passed)} 通过 · ${n(ut.totals.failed)} 失败 · ${n(ut.totals.skipped)} 跳过` : ut ? '产物存在但没有解析出用例数' : '无产物', tone: ut?.totals?.failed ? 'bad' : ut?.totals ? 'good' : '' },
+      { label: 'CI 最近 E2E 用例', value: n(e2e?.totals?.tests), sub: e2e?.totals ? `${n(e2e.totals.passed)} 通过 · ${n(e2e.totals.failed)} 失败/超时 · ${n(e2e.totals.skipped)} 跳过 · ${n(e2e.totals.flaky)} 重试通过` : e2e ? '产物存在但没有解析出用例数' : '无产物', tone: e2e?.totals?.failed ? 'bad' : e2e?.totals ? 'good' : '' },
+    ]);
+  }
+  function uiE2eSection(d) {
+    const view = STATE.uiE2eView;
+    const wrap = (body) => `<div id="ui-e2e" data-ui-e2e class="ue2e-section">${body}</div>`;
+    const hasData = e2eHasData;
+    const { line, every, all, branches, branchCounts, branchRuns, days, desc, current, prev, diff, loading, unreadable } = e2eBoardModel();
+    if (!STATE.e2e || !all.length) {
+      const others = every.length - all.length;
+      const why = !STATE.snap ? '暂无数据' : !STATE.e2e ? '尚未读取到 E2E 执行记录'
+        : others ? `${line?.ref || '当前分支线'} 分支自身在产物保留期内没有 e2e-results 执行记录（另有 ${n(others)} 次来自其他分支的 PR 运行，不计入本分支线）`
+        : '当前分支线在产物保留期内没有 e2e-results 执行记录';
+      return wrap(sectionHead('E2E 质量看板', '按次展示 e2e-results 产物的严格通过率、失败 / 重试用例与逐用例矩阵') + `<div class="card ue2e-empty-card"><h3>等待 E2E 执行记录</h3><p class="muted">${esc(why)}。看板读取 <code>data/e2e/index.json</code>，支持逐次通过率趋势、新增退化识别、失败 / 重试通过分列和用例 × 运行矩阵；在此之前先展示产物用例计数。</p></div>` + testsInventoryTiles(d));
+    }
+    const selected = new Set(view.branches);
+    const t = current.totals;
+    const status = !t.tests ? badge('未产出用例数据', 'bad') : t.failed ? badge(`存在 ${n(t.failed)} 个失败用例`, 'bad') : t.flaky ? badge(`存在 ${n(t.flaky)} 个重试通过`, 'warn') : badge('全部通过', 'good');
+    const branchBar = branches.length > 1 ? `<div class="ue2e-branch-bar" role="group" aria-label="分支筛选（可多选）">
+        <span class="ue2e-branch-lbl">分支（可多选）</span>
+        <button type="button" class="ue2e-branch-chip all${selected.size === 0 ? ' on' : ''}" data-ue2e-branch-all aria-pressed="${selected.size === 0}">全部 (${n(branches.length)})</button>
+        ${branches.map((b) => `<button type="button" class="ue2e-branch-chip${selected.has(b) ? ' on' : ''}" data-ue2e-branch-toggle="${esc(b)}" aria-pressed="${selected.has(b)}"><span class="ue2e-chk" aria-hidden="true">${selected.has(b) ? '✓' : ''}</span><code>${esc(b)}</code><span class="muted">(${n(branchCounts.get(b) || 0)})</span></button>`).join('')}
+      </div>` : '';
+    const controls = `<div class="ue2e-controls">
+      <div class="ue2e-controls-left">
+        <div class="ue2e-meta-line">${status}<span>分支 <code>${esc(current.branch || '—')}</code></span><span>运行 ${current.url ? link(current.url, `#${esc(current.record.run_id)}`) : `#${esc(current.record.run_id)}`}</span><span>${esc(shortDateTime(current.record.created_at))}</span>${/^https:\/\//.test(current.record.artifact_url || '') ? link(current.record.artifact_url, '产物 ↗', ' class="btn small"') : ''}</div>
+        <div class="ue2e-meta-sub muted">${esc(UE2E_EVENT[current.event] || current.event || '运行')} · <code>${esc(current.sha ? current.sha.slice(0, 12) : '—')}</code> · ${n(current.record.reports?.length || 0)} 份 Playwright 报告 · 产物保留至 ${esc(date(current.record.expires_at))}</div>
+      </div>
+      <div class="ue2e-controls-right">
+        <select data-ue2e-run aria-label="切换查看运行"><option value="">最新有效运行</option>${branchRuns.slice(0, 30).map((r) => `<option value="${esc(r.record.artifact_id)}"${String(view.runId) === String(r.record.artifact_id) ? ' selected' : ''}>${esc(`${r.day}${r.time ? ` ${r.time}` : ''} · ${r.branch || '—'} · #${r.record.run_id} · ${hasData(r) ? `${pct(r.passRate)} (${r.totals.passed}/${r.executed})` : '无用例数据'}`)}</option>`).join('')}</select>
+        <div class="seg" role="group" aria-label="趋势时间范围">${[[7, '7天'], [14, '14天'], [30, '30天'], [0, '全部']].map(([value, label]) => `<button type="button" class="${Number(view.range) === value ? 'on' : ''}" data-ue2e-range="${value}">${label}</button>`).join('')}</div>
+      </div>
+    </div>${branchBar}`;
+    const ut = d?.executed?.find((e) => e.artifact.startsWith('ut'));
+    const kpiItems = [
+      { label: '严格通过率', tag: ue2eDelta(current.passRate, prev?.passRate ?? null, { suffix: '%' }),
+        value: current.passRate == null ? '—' : pct(current.passRate), sub: `首次通过 ${n(t.passed)} / ${n(current.executed)}${t.skipped ? ` · 跳过 ${n(t.skipped)}` : ''}`,
+        tone: current.passRate === 100 ? 'good' : t.failed ? 'bad' : current.passRate != null ? 'warn' : '' },
+      { label: '失败 / 重试通过', tag: diff.regressed.length ? badge(`+${diff.regressed.length} 退化`, 'bad') : diff.recovered.length ? badge(`${diff.recovered.length} 恢复`, 'good') : '',
+        value: `<span class="${t.failed ? 'bad-text' : ''}">${n(t.failed)}</span><small> FAIL · </small><span class="${t.flaky ? 'ue2e-flaky-text' : ''}">${n(t.flaky)}</span><small> FLAKY</small>`,
+        sub: t.failed || t.flaky ? '重试用例与失败分开统计，不计入严格通过' : '当前没有失败或重试通过的用例', tone: t.failed ? 'bad' : t.flaky ? 'warn' : 'good' },
+    ];
+    // Quality tiles appear once any run of this line published AI scores or checkpoints.
+    if (all.some((r) => r.quality)) {
+      const cp = current.quality?.checkpoints || {};
+      kpiItems.push(
+        { label: 'AI 均分', tag: ue2eDelta(current.aiAvg, prev?.aiAvg ?? null, { digits: 2 }), value: current.aiAvg == null ? '—' : current.aiAvg.toFixed(2),
+          sub: `${n(current.quality?.ai?.scored ?? 0)} / ${n(current.quality?.ai?.total ?? 0)} 个用例有评分 · 满分 10`, tone: current.aiAvg == null ? '' : current.aiAvg >= 8 ? 'good' : current.aiAvg >= 6 ? 'warn' : 'bad' },
+        { label: '检查点通过率', tag: ue2eDelta(current.cpRate, prev?.cpRate ?? null, { suffix: '%' }), value: current.cpRate == null ? '—' : pct(current.cpRate),
+          sub: `${n(cp.passed ?? 0)} / ${n(cp.total ?? 0)} 个检查点通过`, tone: current.cpRate == null ? '' : current.cpRate === 100 ? 'good' : current.cpRate >= 80 ? 'warn' : 'bad' },
+      );
+    }
+    kpiItems.push(
+      { label: 'E2E 用例', value: `${n(current.executed)}<small>/ ${n(t.tests)}</small>`, sub: `${n(current.record.reports?.length || 0)} 个 slice · 跳过 ${n(t.skipped)}${current.durationS != null ? ` · 运行耗时 ${dur(current.durationS)}` : ''}` },
+      { label: 'UT 最近用例', value: n(ut?.totals?.tests), sub: ut?.totals ? `${n(ut.totals.passed)} 通过 · ${n(ut.totals.failed)} 失败 · ${n(ut.totals.skipped)} 跳过` : ut ? '产物存在但没有解析出用例数' : '无产物', tone: ut?.totals?.failed ? 'bad' : ut?.totals ? 'good' : '' },
+    );
+    const kpis = tiles(kpiItems);
+    const notices = (loading ? `<div class="muted" role="status">正在读取 ${n(loading)} 份执行记录…</div>` : '') + (unreadable ? `<div class="muted" role="status">${n(unreadable)} 份执行记录暂不可读取，已展示其余可用用例。</div>` : '');
+    const shownDays = new Set(desc.map((r) => r.day)).size;
+    return wrap(sectionHead('E2E 质量看板', `已采集 ${n(all.length)} 次运行 · 覆盖 ${n(days.length)} 个执行日 · 按次展示 · 展示最近 ${n(desc.length)} 次 / ${n(shownDays)} 天`)
+      + `<div class="card ue2e-hero-card">${controls}</div>${kpis}${notices}`
+      + `<div class="ue2e-charts-grid">${card('E2E 通过率与结果分布趋势（按次）', ue2ePassTrendChart(desc.slice().reverse(), current), { sub: `近 ${n(desc.length)} 次运行 · 覆盖 ${n(shownDays)} 天 · 同日按时间顺序展示，不按日平均 · Asia/Shanghai` })}${card('关键质量分数趋势（AI 均分 & 检查点）', ue2eScoreTrendChart(desc.slice().reverse(), current), { sub: `近 ${n(desc.length)} 次运行 · 左轴 AI 综合均分（0–10）· 右轴 检查点通过率 · 来源：产物 quality.json` })}</div>`
+      + ue2eIssuesPanel(current, diff, loading)
+      + ue2eMatrix(current, desc.slice(0, 14), diff, loading)
+      + ue2eRunsTable(desc, current));
+  }
+  function rerenderUiE2e() {
+    const box = document.querySelector('[data-ui-e2e]');
+    if (!box) return;
+    const focus = document.activeElement, isSearch = focus?.matches?.('[data-ue2e-q]');
+    const pos = isSearch ? focus.selectionStart : null;
+    box.outerHTML = uiE2eSection(lineSection(STATE.snap, 'tests')?.data);
+    if (isSearch) {
+      const again = document.querySelector('[data-ue2e-q]');
+      again?.focus({ preventScroll: true });
+      if (again && pos != null) try { again.setSelectionRange(pos, pos); } catch (e) { /* ignore */ }
+    }
   }
 
   function renderTests(sec, line) {
     const d = sec?.data;
     let html = sectionState(sec, 'E2E');
+    const history = e2eHistoryContent();
+    html += `<nav class="ue2e-jump-nav" aria-label="E2E 页面分区导航">
+      <button type="button" data-ue2e-jump="ui-e2e">E2E 趋势</button>
+      <button type="button" data-ue2e-jump="ui-e2e-issues">问题与回退</button>
+      <button type="button" data-ue2e-jump="ui-e2e-matrix">用例矩阵</button>
+      <button type="button" data-ue2e-jump="ui-e2e-runs">逐次概览</button>
+      <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>E2E 执行记录</button>
+      <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
+    </nav>`;
+    html += uiE2eSection(d);
     if (!d) return html;
-    const tree = d.tree;
-    const ut = d.executed.find((e) => e.artifact.startsWith('ut'));
-    const e2e = d.executed.find((e) => e.layer === 'e2e' && !e.artifact.startsWith('real-e2e-results'));
-    html += tiles([
-      { label: '测试文件（仓库树）', value: n(tree?.total), sub: tree ? `来源 ${esc(d.tree_source)}` : '文件树不可用' },
-      { label: '有测试的包', value: tree ? `${d.inventory.filter((p) => p.tested).length}<small>/ ${d.inventory.length}</small>` : '—', tone: d.inventory.some((p) => !p.tested) ? 'warn' : 'good' },
-      { label: 'CI 最近 UT 用例', value: n(ut?.totals?.tests), sub: ut?.totals ? `${ut.totals.passed} 通过 · ${ut.totals.failed} 失败 · ${ut.totals.skipped} 跳过` : ut ? '产物存在但没有解析出用例数' : '无产物', tone: ut?.totals?.failed ? 'bad' : ut?.totals ? 'good' : '' },
-      { label: 'CI 最近 E2E 用例', value: n(e2e?.totals?.tests), sub: e2e?.totals ? `${e2e.totals.passed} 通过 · ${e2e.totals.failed} 失败/超时 · ${e2e.totals.skipped} 跳过 · ${e2e.totals.flaky} 重试通过` : e2e ? '产物存在但没有解析出用例数' : '无产物', tone: e2e?.totals?.failed ? 'bad' : e2e?.totals ? 'good' : '' },
-    ]);
-    html += e2eRecordsSection();
-    html += summaryTables(d.summary_tables ?? d.executed);
-    html += realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report);
-    html += taggedSection(d.tagged, line);
+    html += `<div id="e2e-records">${history}</div>`;
+    html += `<div id="legacy-real-e2e">${realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report)}</div>`;
+    return html;
+  }
 
-    // Distribution ----------------------------------------------------------
-    if (tree) {
-      const layerSegs = Object.entries(tree.by_layer).map(([k, v]) => ({ name: LAYER_NAME[k] || k, value: v, color: LAYER_COLOR[k] || 'var(--muted)' }));
-      const pkgs = tree.by_package.slice(0, 20).map((p) => ({ label: p.package, value: p.files, segments: Object.entries(p.layers).map(([k, v]) => ({ name: LAYER_NAME[k] || k, value: v, color: LAYER_COLOR[k] })) }));
-      html += `<div class="grid wide" style="margin-top:12px">
-        ${card('按层分布', stack(layerSegs) + legend(layerSegs) + `<div class="muted" style="margin-top:12px">按语言 / 文件类型分布（同一批 ${n(tree.total)} 个文件，包含所有测试层）</div><div style="margin-top:6px">${bars(Object.entries(tree.by_language).map(([k, v]) => ({ label: k, value: v })))}</div>`, { sub: `测试相关文件共 ${n(tree.total)} 个；上方按层统计` })}
-        ${card('按包 / 目录分布', bars(pkgs) + legend(layerSegs.map((s) => ({ name: s.name, color: s.color }))), { sub: '每行数字是该包 / 目录中的测试相关文件数' })}
-      </div>`;
+  // --- 性能六指标看板（方案 1：7/14 天门禁日历 + 六指标卡片 + 组件明细与同机位折线抽屉）---
+  const PERF_METRICS = [
+    { key: 'size', num: '①', name: '安装包大小', unit: 'MB', sub: 'installer / backend / envs / python / micromamba' },
+    { key: 'install', num: '②', name: '安装时长', unit: 's', sub: 'ditto / NSIS 真实安装计时' },
+    { key: 'first', num: '③', name: '首次初始化', unit: 'ms', sub: 'first session · shell 域组件' },
+    { key: 'warm', num: '④', name: '热启动', unit: 'ms', sub: 'warm session · 热重启链路' },
+    { key: 'chat', num: '⑤', name: '首对话 (8段)', unit: 'ms', sub: 'api 域 8 段配对（run-enqueue → recording-done）' },
+    { key: 'uninstall', num: '⑥', name: '卸载残留', unit: '处', sub: '进程 / 端口 / 数据目录足迹扫描' },
+  ];
+  function perfDemoData() {
+    const days = ['2026-11-21','2026-11-22','2026-11-23','2026-11-24','2026-11-25','2026-11-26','2026-11-27','2026-11-28','2026-11-29','2026-11-30','2026-12-01','2026-12-02','2026-12-03','2026-12-04'];
+    const mkRows = (defs, i) => defs.map(([component, metric, budget, vals, vers, note]) => ({
+      component, metric, sessionKind: metric, durationMs: vals[i], budget, verdict: vers[i], note: note || '',
+    })).filter((r) => r.verdict !== 'none' || r.durationMs != null || r.note);
+    const macDefs = [
+      ['installer', 'size', 830, [548,548.5,549,549.2,550,551,551.4,552.1,552.8,553.4,553.9,554.2,554.6,554.2], Array(14).fill('ok')],
+      ['backend', 'size', 1430, [935,936,938,938.5,939,940,941.2,943.5,944.1,945.6,946.8,947.2,947.9,947.7], Array(14).fill('ok')],
+      ['envs-template', 'size', 530, [348.2,348.5,349,349.4,349.6,349.8,350,350.1,350.2,350.3,350.4,350.4,350.5,350.4], Array(14).fill('ok')],
+      ['python', 'size', 95, [61.8,61.8,61.9,61.9,62,62,62,62,62,62.1,62.1,62,62,62], Array(14).fill('ok')],
+      ['micromamba', 'size', 25, [13.7,13.7,13.8,13.8,13.8,13.8,13.8,13.8,13.8,13.8,13.8,13.8,13.8,13.8], Array(14).fill('ok')],
+      ['install-dit', 'install', 180, [44.2,43.8,45.0,44.1,44.6,43.5,46.2,44.8,43.9,45.1,43.6,44.0,43.1,42.8], Array(14).fill('ok')],
+      ['sidecar-boot', 'first', 3750, [3120,3080,3210,3150,3180,3190,3240,3310,3420,3510,3620,4180,4510,4820], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','regression','regression','regression'], '连续超过基线×1.4（3750ms），构成 REG 连击'],
+      ['electron-ready', 'first', 1500, [890,910,880,905,898,895,920,900,885,910,900,880,910,890], Array(14).fill('ok')],
+      ['venv-probe', 'first', 1200, [650,640,660,655,648,645,670,660,650,680,660,655,650,640], Array(14).fill('ok')],
+      ['db-migrate', 'first', 800, [315,310,322,318,312,308,325,319,314,321,310,316,312,309], Array(14).fill('ok')],
+      ['warmup-done', 'warm', 5000, [1180,1210,1195,1220,1208,1205,1190,1240,1215,1200,1180,1190,5420,5680], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','hang','hang'], '超过 5000ms 绝对红线触发 HANG (issue #1770-F1)'],
+      ['window-show', 'warm', 1000, [405,412,418,408,411,410,415,420,412,418,405,415,412,410], Array(14).fill('ok')],
+      ['api-ping', 'warm', 500, [122,126,124,128,125,125,130,128,124,130,120,128,126,125], Array(14).fill('ok')],
+      ['skills-import', 'chat', 1120, [980,1010,1040,1025,1060,1080,1095,1050,1090,1110,1085,3520,3647,3891], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','regression','regression','regression'], '连续超预算 3.4x，基线待按真机校准 (issue #1770-F2)'],
+      ['agent-build', 'chat', 2100, [1680,1720,1750,1710,1790,1820,1860,1810,1890,1950,2020,4110,4290,4569], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','regression','regression','regression'], '基线 1500ms×1.4=2100ms，连续超标构成两连击'],
+      ['skills-list', 'chat', 1400, [295,302,310,308,315,318,322,312,320,328,316,305,313,385], Array(14).fill('ok')],
+      ['first-byte', 'chat', 11200, [112,115,118,114,119,122,116,120,117,123,119,118,121,120], Array(14).fill('ok')],
+      ['model-dispatch', 'chat', 4200, [98,102,104,101,106,109,105,107,103,110,106,108,105,113], Array(14).fill('ok')],
+      ['run-enqueue', 'chat', 280, [15,18,17,16,19,21,18,20,17,22,18,19,17,26], Array(14).fill('ok')],
+      ['run-schedule', 'chat', 280, [8,9,10,9,10,11,9,10,9,11,10,10,9,10], Array(14).fill('ok')],
+      ['recording-done', 'chat', 700, [9,10,11,10,11,12,10,11,10,12,10,11,11,10], Array(14).fill('ok')],
+      ['residual-data-dir', 'uninstall', 0, [0,0,0,0,0,0,0,0,0,0,0,0,0,1], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','hang'], '检出 ~/.sciencediscovery-cache 未随卸载清理'],
+      ['residual-process', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+      ['residual-port', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+    ];
+    const winDefs = [
+      ['installer', 'size', 860, [612,612,614,614,615,615,616,616,618,618,619,619,620,620], Array(14).fill('ok')],
+      ['install-nsis', 'install', 180, [58,59,61,60,59,62,60,59,61,60,62,61,60,59.4], Array(14).fill('ok')],
+      ['sidecar-boot', 'first', 4200, [3200,3250,3180,3290,3310,3220,3260,3300,3280,3340,3310,3290,3350,3320], Array(14).fill('ok')],
+      ['warmup-done', 'warm', 5000, [1320,1310,1340,1305,1330,1325,1315,1340,1335,1320,1310,1325,1330,1318], Array(14).fill('ok')],
+      ['agent-build', 'chat', 2200, [1820,1850,1890,1860,1910,1940,1920,1960,1990,2010,2050,2080,2150,2480], ['ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','ok','regression'], '首次超过预算（单次 REG 预警，尚未两连击）'],
+      ['skills-import', 'chat', 1400, [980,1010,1025,1040,1055,1070,1060,1085,1095,1110,1105,1120,1150,1180], Array(14).fill('ok')],
+      ['residual-data-dir', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+    ];
+    const runs = [];
+    days.forEach((day, i) => {
+      runs.push({ run_id: 471000 + i, created_at: `${day}T02:28:00Z`, day, machine: 'mac-arm64', gate: i % 5 === 0 ? 'release' : 'nightly', branch: 'main', rows: mkRows(macDefs, i) });
+      runs.push({ run_id: 472000 + i, created_at: `${day}T03:10:00Z`, day, machine: 'win-x64', gate: i % 5 === 0 ? 'release' : 'nightly', branch: 'main', rows: mkRows(winDefs, i) });
+    });
+    return { demo: true, runs };
+  }
+  function perfNormMetric(row) {
+    const k = String(row.metric || row.sessionKind || '').toLowerCase();
+    if (k === 'size' || k === 'install' || k === 'first' || k === 'warm' || k === 'chat' || k === 'uninstall') return k;
+    const c = String(row.component || '').toLowerCase();
+    if (/^(?:run-enqueue|run-schedule|agent-build|skills-list|skills-import|model-dispatch|first-byte|recording-done)$/.test(c)) return 'chat';
+    return 'first';
+  }
+  function perfBadge(st, text) {
+    const lbl = text || (st === 'hang' ? 'HANG 超标' : st === 'reg2' ? 'REG 两连击' : st === 'reg1' || st === 'regression' ? 'REG 预警' : st === 'skipped' || st === 'none' ? '未测量' : '通过');
+    const tone = (st === 'hang' || st === 'reg2' || st === 'fail') ? 'bad' : (st === 'reg1' || st === 'regression' || st === 'warn') ? 'warn' : st === 'ok' ? 'good' : '';
+    return badge(lbl, tone);
+  }
+  function perfFmtVal(v, unit) {
+    if (v == null || !Number.isFinite(Number(v))) return '未测量';
+    const num = Number(v);
+    const txt = Math.abs(num) >= 1000 && unit === 'ms' ? n(Math.round(num)) : Number(num.toFixed(1)).toString();
+    return `${txt} ${unit}`;
+  }
+  function perfTrendSvg(points, budget, unit, activeDay) {
+    const measured = points.filter((p) => p.value != null && Number.isFinite(Number(p.value)));
+    if (!measured.length) return `<div class="muted stabs-chart-empty">所选窗口内均未测量（豁免留空，绝不补 0）</div>`;
+    const w = 540, h = 152, left = 48, right = 16, top = 16, bottom = 26;
+    const maxV = Math.max(...measured.map((p) => Number(p.value)), Number(budget) || 0, 1) * 1.16;
+    const xAt = (i) => points.length === 1 ? (left + w - right) / 2 : left + i * (w - left - right) / (points.length - 1);
+    const yAt = (v) => top + (1 - v / maxV) * (h - top - bottom);
+    const grid = [maxV, maxV / 2, 0].map((v) => `<line class="stabs-grid" x1="${left}" x2="${w - right}" y1="${yAt(v).toFixed(1)}" y2="${yAt(v).toFixed(1)}"></line><text class="stabs-tick" x="${left - 7}" y="${(yAt(v) + 4).toFixed(1)}" text-anchor="end">${esc(Number(v.toFixed(1)).toString())}</text>`).join('');
+    const budgetLine = Number(budget) > 0
+      ? `<line class="perf-budget-line" x1="${left}" x2="${w - right}" y1="${yAt(Number(budget)).toFixed(1)}" y2="${yAt(Number(budget)).toFixed(1)}"></line><text class="perf-budget-lbl" x="${w - right}" y="${(yAt(Number(budget)) - 4).toFixed(1)}" text-anchor="end">预算 ${esc(budget)}${esc(unit)}</text>`
+      : '';
+    // Break polyline across null/unmeasured gaps (never fabricate 0 or connect across gaps).
+    const segs = []; let cur = [];
+    points.forEach((p, i) => {
+      if (p.value != null && Number.isFinite(Number(p.value))) cur.push(`${xAt(i).toFixed(1)},${yAt(Number(p.value)).toFixed(1)}`);
+      else if (cur.length) { segs.push(cur); cur = []; }
+    });
+    if (cur.length) segs.push(cur);
+    const lines = segs.filter((s) => s.length > 1).map((s) => `<polyline class="stabs-line" points="${s.join(' ')}"></polyline>`).join('');
+    const dots = points.map((p, i) => {
+      const label = `${p.day} · ${p.value != null ? `${p.value}${unit}` : '未测量'}${p.verdict ? ` · ${p.verdict}` : ''}${p.run_id ? ` · run #${p.run_id}` : ''}${p.note ? ` · ${p.note}` : ''}`;
+      if (p.value == null || !Number.isFinite(Number(p.value))) {
+        return p.verdict === 'hang'
+          ? `<text class="perf-gap-x" x="${xAt(i).toFixed(1)}" y="${(top + 16).toFixed(1)}" text-anchor="middle"${tip(label)}>✕<title>${esc(label)}</title></text>`
+          : `<text class="stabs-tick" x="${xAt(i).toFixed(1)}" y="${(h - bottom - 6).toFixed(1)}" text-anchor="middle"${tip(label)}>·<title>${esc(label)}</title></text>`;
+      }
+      const cls = p.verdict === 'hang' ? 'bad' : p.verdict === 'regression' ? 'warn' : 'good';
+      const isCur = p.day === activeDay;
+      return `<circle class="perf-dot ${cls}${isCur ? ' cur' : ''}" cx="${xAt(i).toFixed(1)}" cy="${yAt(Number(p.value)).toFixed(1)}" r="${isCur ? 5 : 3.8}"${tip(label)}><title>${esc(label)}</title></circle>`;
+    }).join('');
+    const every = Math.max(1, Math.ceil(points.length / 7));
+    const labels = points.map((p, i) => (i % every === 0 || i === points.length - 1) ? `<text class="stabs-tick" x="${xAt(i).toFixed(1)}" y="${h - 7}" text-anchor="middle">${esc(p.day.slice(5, 10))}</text>` : '').join('');
+    return `<svg class="stabs-chart perf-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="同机位性能趋势">${grid}${budgetLine}${lines}${dots}${labels}</svg>`;
+  }
+  function rerenderPerf() {
+    const box = document.getElementById('tab-perf');
+    if (!box || !STATE.snap) return;
+    const line = currentLine(STATE.snap);
+    box.innerHTML = lineBar(STATE.snap) + renderPerf(lineSection(STATE.snap, 'tests'), line);
+  }
+  function renderPerf(sec, line) {
+    const d = sec?.data;
+    const realPerf = d?.perf && Array.isArray(d.perf.runs) && d.perf.runs.length ? d.perf : null;
+    const view = STATE.perfView;
+    const usingDemo = !realPerf && view.demo;
+    const source = realPerf || (usingDemo ? perfDemoData() : null);
+
+    let html = sectionState(sec, '性能');
+    html += sectionHead('性能六指标看板', '桌面端全生命周期看护（①安装包 · ②安装时长 · ③首次初始化 · ④热启动 · ⑤首对话 · ⑥卸载残留）· 同机位趋势严格隔离');
+
+    if (!realPerf) {
+      html += `<div class="banner warn"><span class="icon">▲</span><div><div class="title">${usingDemo ? '当前分支线尚未采集到 perf-metrics 产物（正在展示六指标契约示例预览）' : '尚未采集到 perf-metrics 产物'}</div><div>待 Nightly / Release 门禁上传 <code>perf-metrics</code> 产物（含 <code>size.json</code> / <code>install.json</code> / <code>sessions.json</code> / <code>uninstall.json</code>）后，将自动切换为真实实测数据。<button type="button" class="btn small" style="margin-left:8px" data-perf-demo="${usingDemo ? '0' : '1'}">${usingDemo ? '关闭示例预览' : '载入示例预览'}</button></div></div></div>`;
+      if (!source) return html;
     }
 
-    html += sectionHead('按包的测试结构', '源文件数不含测试与 .d.ts；CI 用例只显示可映射到包的报告数量；覆盖率见 Coverage 页');
-    html += `<div class="card">${table('t-inv', [
-      { key: 'package', label: '包', render: (p) => `<code>${esc(p.package)}</code>` },
-      { key: 'tested', label: '状态', render: (p) => (p.tested ? badge('有测试', 'good') : badge('无测试', 'bad')), sort: (p) => (p.tested ? 1 : 0) },
-      { key: 'source_files', label: '源文件', num: true },
-      { key: 'test_files', label: '测试文件', num: true },
-      { key: 'ratio', label: '测试/源 比', num: true, render: (p) => (p.ratio == null ? '—' : `${ratioBar(Math.min(p.ratio, 1) * 100, p.ratio >= 0.5 ? 'good' : p.ratio > 0 ? 'warn' : 'bad')}${p.ratio.toFixed(2)}`) },
-      { key: 'ci_cases', label: 'CI 用例', num: true, render: (p) => (p.ci_cases == null ? '<span class="muted">—</span>' : `${n(p.ci_cases)}${p.ci_failed ? ` <span class="bad">(${p.ci_failed} 失败)</span>` : ''}`) },
-      { key: 'layers', label: '层', render: (p) => Object.entries(p.layers).map(([k, v]) => `${k} ${v}`).join(' · '), sortable: false },
-    ], d.inventory, { defaultSort: { key: 'ratio', dir: 'asc' } })}</div>`;
-    if (Object.keys(d.test_scripts || {}).length) html += `<div class="card" style="margin-top:12px"><h3>根 package.json 测试脚本</h3>${kv(Object.entries(d.test_scripts).map(([k, v]) => [k, `<code>${esc(v)}</code>`]))}</div>`;
-    return html;
+    const allRuns = source.runs.map((r) => ({ ...r, day: r.day || scoreDay(r.created_at) || '', gate: String(r.gate || 'nightly').toLowerCase(), machine: String(r.machine || 'default') }));
+    const machines = [...new Set(allRuns.map((r) => r.machine))];
+    if (!machines.includes(view.machine)) view.machine = machines[0] || '';
+    const gates = [...new Set(allRuns.filter((r) => r.machine === view.machine).map((r) => r.gate))];
+    if (view.gate !== 'all' && !gates.includes(view.gate)) view.gate = 'all';
+
+    const filteredRuns = allRuns.filter((r) => r.machine === view.machine && (view.gate === 'all' || r.gate === view.gate))
+      .sort((a, b) => a.day.localeCompare(b.day) || (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0));
+
+    // Build continuous day axis (last 7 or 14 days from latest run day)
+    const range = view.range === 7 ? 7 : 14;
+    const runByDay = new Map();
+    for (const r of filteredRuns) if (r.day) runByDay.set(r.day, r);
+    const sortedDays = [...runByDay.keys()].sort();
+    const lastDay = sortedDays.at(-1) || '';
+    const visibleDays = [];
+    if (lastDay) {
+      const endTs = Date.parse(`${lastDay}T00:00:00Z`);
+      for (let i = range - 1; i >= 0; i--) {
+        visibleDays.push(new Date(endTs - i * 86400000).toISOString().slice(0, 10));
+      }
+    }
+    if (!visibleDays.includes(view.day)) view.day = lastDay;
+    const activeDay = view.day;
+
+    // Collect all components per metric across the visible runs of this machine
+    const compIndex = new Map(); // metric -> Map(comp -> Map(day -> row))
+    for (const m of PERF_METRICS) compIndex.set(m.key, new Map());
+    for (const dy of visibleDays) {
+      const r = runByDay.get(dy);
+      for (const row of r?.rows || []) {
+        const mk = perfNormMetric(row);
+        const cmap = compIndex.get(mk);
+        if (!cmap) continue;
+        if (!cmap.has(row.component)) cmap.set(row.component, new Map());
+        cmap.get(row.component).set(dy, { ...row, run_id: r.run_id, url: r.url || '' });
+      }
+    }
+
+    const rowAt = (mk, comp, dy) => compIndex.get(mk)?.get(comp)?.get(dy) || null;
+    const isReg2 = (mk, comp, dyIdx) => {
+      const cur = rowAt(mk, comp, visibleDays[dyIdx]);
+      if (!cur || cur.verdict !== 'regression') return false;
+      for (let i = dyIdx - 1; i >= 0; i--) {
+        const prev = rowAt(mk, comp, visibleDays[i]);
+        if (prev && prev.verdict !== 'skipped') return prev.verdict === 'regression';
+      }
+      return false;
+    };
+    const compStatusAt = (mk, comp, dyIdx) => {
+      const r = rowAt(mk, comp, visibleDays[dyIdx]);
+      if (!r || r.verdict === 'skipped' || r.verdict === 'none') return 'none';
+      if (r.verdict === 'hang') return 'hang';
+      if (r.verdict === 'regression') return isReg2(mk, comp, dyIdx) ? 'reg2' : 'reg1';
+      return 'ok';
+    };
+    const metricStatusAt = (mk, dyIdx) => {
+      const comps = [...(compIndex.get(mk)?.keys() || [])];
+      if (!comps.length) return 'none';
+      const sts = comps.map((c) => compStatusAt(mk, c, dyIdx));
+      if (sts.every((s) => s === 'none')) return 'none';
+      if (sts.includes('hang')) return 'hang';
+      if (sts.includes('reg2')) return 'reg2';
+      if (sts.includes('reg1')) return 'reg1';
+      return 'ok';
+    };
+    const dayOverallAt = (dyIdx) => {
+      if (!runByDay.has(visibleDays[dyIdx])) return 'none';
+      const sts = PERF_METRICS.map((m) => metricStatusAt(m.key, dyIdx));
+      if (sts.includes('hang') || sts.includes('reg2')) return 'fail';
+      if (sts.includes('reg1')) return 'warn';
+      if (sts.includes('ok')) return 'ok';
+      return 'none';
+    };
+
+    const activeIdx = Math.max(0, visibleDays.indexOf(activeDay));
+    const activeRun = runByDay.get(activeDay) || null;
+    const sparkHtml = (sts) => `<span class="ngw-sparkbar" aria-hidden="true">${sts.map((s, i) => `<i class="ngw-seg ${s === 'hang' || s === 'reg2' ? 'bad' : s === 'reg1' ? 'warn' : s === 'ok' ? 'good' : 'empty'}${i === activeIdx ? ' cur' : ''}"></i>`).join('')}</span>`;
+
+    // Top Controls + 7/14-day Calendar Bar
+    const dayStrip = visibleDays.map((dy, i) => {
+      const st = dayOverallAt(i), on = dy === activeDay;
+      const cls = st === 'fail' ? 'bad' : st === 'warn' ? 'warn' : st === 'ok' ? 'good' : 'empty';
+      const mk = st === 'fail' ? '✕' : st === 'warn' ? '▲' : st === 'ok' ? '✓' : '−';
+      const r = runByDay.get(dy);
+      const desc = `${dy}${r ? ` · ${r.machine} · ${r.gate} · Run #${r.run_id}` : ' · 当日无该机位运行'}`;
+      return `<button type="button" class="ngw-day ${cls}${on ? ' on' : ''}" data-perf-day="${esc(dy)}" aria-pressed="${on}"${tip(desc)}><span class="ngw-day-mk">${mk}</span><span class="ngw-day-dt">${esc(dy.slice(5, 10))}</span></button>`;
+    }).join('');
+
+    const controlsBar = `<div class="card ngw-cal">
+      <div class="ngw-cal-top">
+        <div class="ngw-cal-left">
+          <strong>同机位近 ${n(range)} 天性能门禁日历</strong>
+          <span class="muted">${activeRun ? `${activeDay} · Run #${esc(activeRun.run_id)} · ${esc(activeRun.gate)}` : `${activeDay || '—'} · 当日未运行`}</span>
+        </div>
+        <div class="perf-ctrl-group">
+          <div class="seg" role="group" aria-label="切换机位">${machines.map((m) => `<button type="button" class="${view.machine === m ? 'on' : ''}" data-perf-machine="${esc(m)}">${esc(m)}</button>`).join('')}</div>
+          <div class="seg" role="group" aria-label="切换门禁">${[['all', '全部门禁'], ['nightly', 'Nightly'], ['release', 'Release']].map(([k, lbl]) => `<button type="button" class="${view.gate === k ? 'on' : ''}" data-perf-gate="${k}">${lbl}</button>`).join('')}</div>
+          <div class="seg" role="group" aria-label="切换时间窗口">${[7, 14].map((r) => `<button type="button" class="${range === r ? 'on' : ''}" data-perf-range="${r}">近 ${r} 天</button>`).join('')}</div>
+        </div>
+      </div>
+      <div class="ngw-day-strip">${dayStrip}</div>
+    </div>`;
+
+    // 2x3 Six-Metric Cards
+    if (!PERF_METRICS.some((m) => m.key === view.metric)) view.metric = 'chat';
+    const cardsHtml = PERF_METRICS.map((m) => {
+      const st = metricStatusAt(m.key, activeIdx);
+      const on = m.key === view.metric;
+      const comps = [...(compIndex.get(m.key)?.keys() || [])];
+      const firstRow = comps.length ? rowAt(m.key, comps[0], activeDay) : null;
+      const hangCnt = comps.filter((c) => compStatusAt(m.key, c, activeIdx) === 'hang').length;
+      const regCnt = comps.filter((c) => ['reg1', 'reg2'].includes(compStatusAt(m.key, c, activeIdx))).length;
+      const mainVal = hangCnt ? `${hangCnt} HANG` : regCnt ? `${regCnt} REG` : firstRow ? perfFmtVal(firstRow.durationMs, m.unit) : '未测量';
+      const tone = st === 'hang' || st === 'reg2' ? 'bad' : st === 'reg1' ? 'warn' : st === 'ok' ? 'good' : 'empty';
+      const daySts = visibleDays.map((_, i) => metricStatusAt(m.key, i));
+      return `<button type="button" class="e2eg-card ${tone}${on ? ' on' : ''}" data-perf-metric="${m.key}" aria-pressed="${on}">
+        <div class="e2eg-card-top"><span class="e2eg-card-title"><span class="e2eg-dot ${tone}" aria-hidden="true"></span>${m.num} ${esc(m.name)}</span>${perfBadge(st)}</div>
+        <div class="e2eg-card-body"><div class="e2eg-card-num">${esc(mainVal)}</div><div class="e2eg-card-sub">${n(comps.length)} 组件${firstRow?.budget != null ? ` · 预算 ${esc(firstRow.budget)}${esc(m.unit)}` : ''}</div></div>
+        ${sparkHtml(daySts)}
+      </button>`;
+    }).join('');
+
+    // Selected Metric: Left Component List + Right Same-Machine Trend Drawer
+    const activeMetric = PERF_METRICS.find((m) => m.key === view.metric) || PERF_METRICS[0];
+    const orderRank = { hang: 0, reg2: 1, reg1: 2, none: 3, ok: 4 };
+    const comps = [...(compIndex.get(activeMetric.key)?.keys() || [])]
+      .sort((a, b) => (orderRank[compStatusAt(activeMetric.key, a, activeIdx)] ?? 5) - (orderRank[compStatusAt(activeMetric.key, b, activeIdx)] ?? 5) || a.localeCompare(b));
+    if (!comps.includes(view.comp)) view.comp = comps[0] || '';
+    const activeComp = view.comp;
+
+    const listHtml = comps.length ? comps.map((c) => {
+      const r = rowAt(activeMetric.key, c, activeDay);
+      const st = compStatusAt(activeMetric.key, c, activeIdx);
+      const isSel = c === activeComp;
+      const rowCls = st === 'hang' || st === 'reg2' ? 'failed' : st === 'reg1' ? 'flaky' : '';
+      const daySts = visibleDays.map((_, i) => compStatusAt(activeMetric.key, c, i));
+      return `<button type="button" class="e2eg-row perf-row ${rowCls}${isSel ? ' on' : ''}" data-perf-comp="${esc(c)}" aria-pressed="${isSel}">
+        <div class="e2eg-row-main">
+          <div class="e2eg-row-top">${perfBadge(st)}<code class="e2eg-row-title">${esc(c)}</code></div>
+          <div class="perf-row-spark">${sparkHtml(daySts)}</div>
+        </div>
+        <div class="e2eg-row-right"><span class="e2eg-row-metric">${esc(perfFmtVal(r?.durationMs, activeMetric.unit))}</span><span class="e2eg-row-action">${r?.budget != null ? `预算 ${esc(r.budget)}${esc(activeMetric.unit)}` : '详情 ›'}</span></div>
+      </button>`;
+    }).join('') : empty('该指标暂无组件数据');
+
+    let drawerHtml = empty('点击左侧组件查看同机位历史趋势');
+    if (activeComp) {
+      const r = rowAt(activeMetric.key, activeComp, activeDay);
+      const st = compStatusAt(activeMetric.key, activeComp, activeIdx);
+      const pts = visibleDays.map((dy) => {
+        const row = rowAt(activeMetric.key, activeComp, dy);
+        return { day: dy, value: row?.durationMs ?? null, verdict: row?.verdict || '', budget: row?.budget ?? null, run_id: row?.run_id || '', note: row?.note || '' };
+      });
+      const budgetVal = r?.budget ?? pts.findLast((p) => p.budget != null)?.budget ?? null;
+      const noteText = r?.note || pts.findLast((p) => p.note)?.note || '';
+      const ratioText = (r?.durationMs != null && Number(budgetVal) > 0) ? `${((Number(r.durationMs) / Number(budgetVal)) * 100).toFixed(1)}%` : '—';
+      drawerHtml = `<div class="e2eg-drawer-head">
+          <div class="e2eg-drawer-tags"><span class="stabs-tag">${esc(view.machine)} · ${activeMetric.num} ${esc(activeMetric.name)}</span>${perfBadge(st)}</div>
+          <h4 class="e2eg-drawer-title"><code>${esc(activeComp)}</code></h4>
+          <div class="e2eg-drawer-meta muted">${activeDay} · 同机位独立趋势链 · 预算虚线 + 未测量留空</div>
+        </div>
+        ${noteText && st !== 'ok' ? `<div class="ngw-diag ${st === 'hang' || st === 'reg2' ? 'bad' : 'warn'}"><strong>异常说明：</strong>${esc(noteText)}</div>` : ''}
+        <div class="e2eg-kpis">
+          <div class="e2eg-kpi"><span>${esc(activeDay)} 实测</span><strong>${esc(perfFmtVal(r?.durationMs, activeMetric.unit))}</strong></div>
+          <div class="e2eg-kpi"><span>预算上限</span><strong>${budgetVal != null ? `${esc(budgetVal)} ${esc(activeMetric.unit)}` : '—'}</strong></div>
+          <div class="e2eg-kpi"><span>预算占用率</span><strong>${esc(ratioText)}</strong></div>
+          <div class="e2eg-kpi"><span>判定状态</span><strong>${st === 'hang' ? 'HANG 阻断' : st === 'reg2' ? 'REG 两连击' : st === 'reg1' ? 'REG 首跑预警' : st === 'ok' ? '通过' : '未测量'}</strong></div>
+        </div>
+        <div class="e2eg-drawer-trend">
+          <div class="e2eg-drawer-trend-head"><span>同机位（${esc(view.machine)}）近 ${n(range)} 天折线趋势</span><span class="muted">点色 = 当次判定</span></div>
+          ${perfTrendSvg(pts, budgetVal, activeMetric.unit, activeDay)}
+        </div>`;
+    }
+
+    return `${html}<div class="e2eg-board">
+      ${controlsBar}
+      <div class="perf-cards" role="tablist" aria-label="性能六指标">${cardsHtml}</div>
+      <div class="card e2eg-panel">
+        <div class="e2eg-split">
+          <div class="e2eg-list-wrap">
+            <div class="e2eg-list-head"><span>${activeMetric.num} ${esc(activeMetric.name)} · ${esc(activeDay)} 组件明细（异常置顶）</span><span class="num">${n(comps.length)} 项</span></div>
+            <div class="e2eg-list">${listHtml}</div>
+          </div>
+          <aside class="e2eg-drawer" aria-label="组件性能趋势">${drawerHtml}</aside>
+        </div>
+      </div>
+    </div>`;
   }
 
   // Directory tree over per-file totals. Directories add up their files; a chain of
@@ -1408,7 +3016,7 @@
     const snap = STATE.snap;
     const render = (id, fn) => { const el = $(`#tab-${id}`); if (el) el.innerHTML = fn(); };
     if (!snap) {
-      ['overview', 'issues', 'prs', 'ci', 'tests', 'coverage'].forEach((id) => render(id, () => `<div class="skeleton">${STATE.status?.refreshing ? '<span class="spinner"></span>采集中…' : '暂无数据'}</div>`));
+      ['overview', 'issues', 'prs', 'ci', 'tests', 'perf', 'coverage'].forEach((id) => render(id, () => `<div class="skeleton">${STATE.status?.refreshing ? '<span class="spinner"></span>采集中…' : '暂无数据'}</div>`));
       return;
     }
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${STATE.tab}`));
@@ -1425,6 +3033,7 @@
     }
     safe('ci', () => lineBar(snap) + renderCI(lineSection(snap, 'ci'), line));
     safe('tests', () => lineBar(snap) + renderTests(lineSection(snap, 'tests'), line));
+    safe('perf', () => lineBar(snap) + renderPerf(lineSection(snap, 'tests'), line));
     safe('coverage', () => lineBar(snap) + renderCoverage(lineSection(snap, 'tests'), line));
     pinLanes(keep);
     try { if (window.GSBBoard) window.GSBBoard.onSnapshot(snap); } catch (err) { console.error(err); }
@@ -1510,17 +3119,133 @@
   }
   // ------------------------------------------------------------ events
   $('#tab-tests').addEventListener('change', (ev) => {
-    if (!ev.target.matches('[data-summary-group]')) return;
-    STATE.summaryGroup = ev.target.value;
-    renderTabs();
+    if (ev.target.matches('[data-ue2e-run]')) {
+      STATE.uiE2eView.runId = ev.target.value;
+      rerenderUiE2e();
+      return;
+    }
+    if (ev.target.matches('[data-ue2e-category]')) {
+      STATE.uiE2eView.category = ev.target.value;
+      rerenderUiE2e();
+      return;
+    }
   });
   $('#tab-tests').addEventListener('input', (ev) => {
+    const gateQ = ev.target.closest('[data-e2eg-q]');
+    if (gateQ) {
+      STATE.e2eGateView.q = gateQ.value;
+      renderE2EHistory();
+      return;
+    }
+    const stabsQ = ev.target.closest('[data-stabs-q]');
+    if (stabsQ) {
+      STATE.summaryView.q = stabsQ.value;
+      rerenderSummary();
+      return;
+    }
+    const ueQ = ev.target.closest('[data-ue2e-q]');
+    if (ueQ) {
+      STATE.uiE2eView.q = ueQ.value;
+      rerenderUiE2e();
+      return;
+    }
     const el = ev.target.closest('[data-e2e-filter]');
     if (!el) return;
     STATE.e2eFilter[el.dataset.e2eFilter] = el.value;
     renderE2EHistory();
   });
   document.addEventListener('click', (ev) => {
+    const ueBranchAll = ev.target.closest('[data-ue2e-branch-all]');
+    if (ueBranchAll) {
+      STATE.uiE2eView.branches = [];
+      STATE.uiE2eView.runId = '';
+      rerenderUiE2e();
+      return;
+    }
+    const ueBranchToggle = ev.target.closest('[data-ue2e-branch-toggle]');
+    if (ueBranchToggle) {
+      const branches = STATE.uiE2eView.branches.slice(), target = ueBranchToggle.dataset.ue2eBranchToggle;
+      const at = branches.indexOf(target);
+      if (at >= 0) branches.splice(at, 1); else branches.push(target);
+      STATE.uiE2eView.branches = branches;
+      STATE.uiE2eView.runId = '';
+      rerenderUiE2e();
+      return;
+    }
+    const perf = ev.target.closest('[data-perf-machine], [data-perf-gate], [data-perf-range], [data-perf-day], [data-perf-metric], [data-perf-comp], [data-perf-demo]');
+    if (perf) {
+      const d = perf.dataset;
+      if (d.perfMachine != null) { STATE.perfView.machine = d.perfMachine; STATE.perfView.comp = ''; }
+      else if (d.perfGate != null) STATE.perfView.gate = d.perfGate;
+      else if (d.perfRange != null) STATE.perfView.range = Number(d.perfRange) === 7 ? 7 : 14;
+      else if (d.perfDay != null) STATE.perfView.day = d.perfDay;
+      else if (d.perfMetric != null) { STATE.perfView.metric = d.perfMetric; STATE.perfView.comp = ''; }
+      else if (d.perfComp != null) STATE.perfView.comp = d.perfComp;
+      else if (d.perfDemo != null) STATE.perfView.demo = d.perfDemo === '1';
+      rerenderPerf();
+      return;
+    }
+    const ngw = ev.target.closest('[data-ngw-range], [data-ngw-day], [data-ngw-tile], [data-ngw-metric]');
+    if (ngw) {
+      const d = ngw.dataset;
+      if (d.ngwRange != null) STATE.nightlyView.range = Number(d.ngwRange) === 7 ? 7 : 14;
+      else if (d.ngwDay != null) STATE.nightlyView.day = d.ngwDay;
+      else if (d.ngwTile != null) STATE.nightlyView.tileId = d.ngwTile;
+      else if (d.ngwMetric != null) STATE.nightlyView.metric = d.ngwMetric;
+      rerenderNightlyWall();
+      return;
+    }
+    const e2eg = ev.target.closest('[data-e2eg-tier], [data-e2eg-suite], [data-e2eg-status], [data-e2eg-case], [data-e2eg-metric]');
+    if (e2eg) {
+      const d = e2eg.dataset;
+      if (d.e2egTier != null) { STATE.e2eGateView.tier = d.e2egTier; STATE.e2eGateView.suite = 'ALL'; STATE.e2eGateView.caseRaw = ''; }
+      else if (d.e2egSuite != null) { STATE.e2eGateView.suite = d.e2egSuite; STATE.e2eGateView.caseRaw = ''; }
+      else if (d.e2egStatus != null) STATE.e2eGateView.status = d.e2egStatus;
+      else if (d.e2egCase != null) STATE.e2eGateView.caseRaw = d.e2egCase;
+      else if (d.e2egMetric != null) STATE.e2eGateView.metric = d.e2egMetric;
+      renderE2EHistory();
+      return;
+    }
+    const stabs = ev.target.closest('[data-stabs-tab], [data-stabs-case], [data-stabs-metric], [data-stabs-filter]');
+    if (stabs) {
+      const d = stabs.dataset;
+      if (d.stabsTab != null) STATE.summaryView.tab = d.stabsTab;
+      else if (d.stabsCase != null) STATE.summaryView.case = d.stabsCase;
+      else if (d.stabsMetric != null) STATE.summaryView.metric = d.stabsMetric;
+      else if (d.stabsFilter != null) STATE.summaryView.status = d.stabsFilter;
+      rerenderSummary();
+      return;
+    }
+    const ueJump = ev.target.closest('[data-ue2e-jump]');
+    if (ueJump) {
+      document.getElementById(ueJump.dataset.ue2eJump)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    const uePickRun = ev.target.closest('[data-ue2e-pick-run]');
+    if (uePickRun) {
+      STATE.uiE2eView.runId = uePickRun.dataset.ue2ePickRun || '';
+      rerenderUiE2e();
+      return;
+    }
+    const ueRange = ev.target.closest('[data-ue2e-range]');
+    if (ueRange) {
+      STATE.uiE2eView.range = Number(ueRange.dataset.ue2eRange) || 0;
+      rerenderUiE2e();
+      return;
+    }
+    const ueFilter = ev.target.closest('[data-ue2e-filter]');
+    if (ueFilter) {
+      STATE.uiE2eView.filter = ueFilter.dataset.ue2eFilter || 'all';
+      rerenderUiE2e();
+      return;
+    }
+    const ueCatPick = ev.target.closest('[data-ue2e-cat-pick]');
+    if (ueCatPick) {
+      const next = ueCatPick.dataset.ue2eCatPick || '';
+      STATE.uiE2eView.category = STATE.uiE2eView.category === next ? '' : next;
+      rerenderUiE2e();
+      return;
+    }
     const category = ev.target.closest('[data-e2e-category]');
     if (category) {
       const open = category.getAttribute('aria-expanded') !== 'true';
@@ -1569,6 +3294,9 @@
       // Branch filters and coverage weeks belong to the line that was shown.
       STATE.filters.runBranch = '';
       STATE.coverageWeekOffset = 0;
+      // The quality board's run and branch picks belong to the line that was shown.
+      STATE.uiE2eView.runId = '';
+      STATE.uiE2eView.branches = [];
       try { localStorage.setItem(LINE_KEY, STATE.line); } catch (e) { /* private mode */ }
       renderTabs();
       loadE2EHistory();

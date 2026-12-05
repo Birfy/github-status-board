@@ -376,7 +376,7 @@ def parse_artifact_zip(name: str, blob: bytes) -> dict:
     """Open an artifact and run every parser that applies. Never raises on content errors."""
     result = {"name": name, "bytes": len(blob), "entries": 0, "summary": None,
               "coverage_manifest": None, "run_log": None, "playwright": None,
-              "junit": [], "coverage": [], "journeys": 0}
+              "junit": [], "coverage": [], "journeys": 0, "perf": None}
     try:
         zf = zipfile.ZipFile(io.BytesIO(blob))
     except zipfile.BadZipFile:
@@ -416,6 +416,8 @@ def parse_artifact_zip(name: str, blob: bytes) -> dict:
                     result["coverage"].append(parsed)
         except (ValueError, KeyError, zipfile.BadZipFile):
             continue
+    from .perf import parse_perf_zip
+    result["perf"] = parse_perf_zip(zf, names)
     return result
 
 
