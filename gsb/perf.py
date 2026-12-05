@@ -1,0 +1,120 @@
+"""Parse desktop performance 6-metric artifacts (size / install / sessions / uninstall JSON)."""
+from __future__ import annotations
+
+import json
+import zipfile
+
+PERF_FILES = ("size.json", "install.json", "sessions.json", "uninstall.json")
+CHAT_COMPONENTS = frozenset({
+    "run-enqueue", "run-schedule", "agent-build", "skills-list",
+    "skills-import", "model-dispatch", "first-byte", "recording-done",
+})
+
+
+def _infer_metric(file_name: str, row: dict) -> str:
+    kind = str(row.get("metric") or row.get("sessionKind") or "").strip().lower()
+    if kind in ("size", "install", "first", "warm", "chat", "uninstall"):
+        if kind in ("first", "warm") and str(row.get("component") or "").lower() in CHAT_COMPONENTS:
+            return "chat"
+        return kind
+    if file_name == "size.json":
+        return "size"
+    if file_name == "install.json":
+        return "install"
+    if file_name == "uninstall.json":
+        return "uninstall"
+    if str(row.get("component") or "").lower() in CHAT_COMPONENTS:
+        return "chat"
+    return "first"
+
+
+def _extract_rows(file_name: str, doc) -> tuple[str | None, list[dict]]:
+    machine = None
+    raw_rows = []
+    if isinstance(doc, dict):
+        machine = doc.get("machine") or doc.get("platform")
+        for key in ("rows", "components", "results", "items"):
+            if isinstance(doc.get(key), list):
+                raw_rows.extend(doc[key])
+        if isinstance(doc.get("sessions"), list):
+            for sess in doc["sessions"]:
+                if isinstance(sess, dict):
+                    machine = machine or sess.get("machine")
+                    sk = sess.get("sessionKind") or sess.get("kind")
+                    for key in ("rows", "components", "results"):
+                        if isinstance(sess.get(key), list):
+                            for item in sess[key]:
+                                if isinstance(item, dict):
+                                    raw_rows.append({"sessionKind": sk, **item})
+    elif isinstance(doc, list):
+        raw_rows = doc
+    rows = []
+    for item in raw_rows:
+        if not isinstance(item, dict) or not item.get("component"):
+            continue
+        val = item.get("durationMs")
+        if val is None and "value" in item:
+            val = item.get("value")
+        # Never fabricate 0 for missing / unmeasured rows.
+        num_val = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+        budget = item.get("budget")
+        num_budget = float(budget) if isinstance(budget, (int, float)) and not isinstance(budget, bool) else None
+        verdict = str(item.get("verdict") or ("skipped" if num_val is None else "ok")).strip().lower()
+        note = str(item.get("note") or item.get("missing") or "").strip()[:240]
+        rows.append({
+            "component": str(item["component"])[:120],
+            "metric": _infer_metric(file_name, item),
+            "sessionKind": str(item.get("sessionKind") or _infer_metric(file_name, item))[:32],
+            "durationMs": num_val,
+            "budget": num_budget,
+            "verdict": verdict,
+            "note": note,
+        })
+    return (str(machine) if machine else None), rows
+
+
+def parse_perf_zip(zf: zipfile.ZipFile, names: list[str]) -> dict | None:
+    """Extract normalized 6-metric performance rows from a perf-metrics artifact ZIP."""
+    machine = None
+    rows: list[dict] = []
+    for entry in names:
+        base = entry.rsplit("/", 1)[-1].lower()
+        if base not in PERF_FILES:
+            continue
+        try:
+            doc = json.loads(zf.read(entry))
+        except (ValueError, KeyError, zipfile.BadZipFile):
+            continue
+        found_machine, found_rows = _extract_rows(base, doc)
+        if found_machine and not machine:
+            machine = found_machine
+        rows.extend(found_rows)
+    if not rows:
+        return None
+    return {"machine": machine or "default", "rows": rows}
+
+
+def project_perf(runs: list[dict], limit: int = 30) -> dict | None:
+    """Collect per-run performance snapshots for the dashboard Performance tab."""
+    out = []
+    for run in runs:
+        gate = "release" if run.get("channel") == "release" else "nightly"
+        for art in run.get("tests") or []:
+            perf = art.get("perf")
+            if not isinstance(perf, dict) or not perf.get("rows"):
+                continue
+            out.append({
+                "run_id": run.get("id"),
+                "attempt": run.get("attempt", 1),
+                "branch": run.get("branch"),
+                "created_at": run.get("created_at"),
+                "url": art.get("url") or run.get("url"),
+                "artifact": art.get("name") or "perf-metrics",
+                "machine": perf.get("machine") or "default",
+                "gate": gate,
+                "rows": perf["rows"],
+            })
+    if not out:
+        return None
+    out.sort(key=lambda r: (str(r.get("created_at") or ""), int(r.get("run_id") or 0)))
+    return {"runs": out[-limit:]}
