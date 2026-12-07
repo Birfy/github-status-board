@@ -149,7 +149,7 @@
   function toolbarHtml(items) {
     const d = B.data, f = B.prefs.filters, p = B.prefs;
     const sel = (name, list, cur, allLabel, noneLabel) => `<select data-bfilter="${name}"><option value="">${allLabel}</option>${noneLabel ? `<option value="${NONE}"${cur === NONE ? ' selected' : ''}>${noneLabel}</option>` : ''}${list.map((x) => { const [v, l] = Array.isArray(x) ? x : [x, x]; return `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`; }).join('')}</select>`;
-    const chips = Object.entries(f).filter(([k, v]) => v).map(([k, v]) => `<span class="chip">${esc({ q: '搜索', state: '状态', priority: '优先级', area: '区域', source: '来源', channel: '渠道', type: '类型', label: '标签', assignee: '负责人', author: '作者', iteration: '迭代', milestone: '里程碑' }[k])}: ${esc(v === NONE ? '无' : v)} <button data-bclear="${k}">×</button></span>`).join('');
+    const chips = Object.entries(f).filter(([k, v]) => v).map(([k, v]) => `<span class="chip">${esc({ q: '搜索', state: '状态', priority: '优先级', area: '区域', source: '来源', channel: '渠道', type: '类型', label: '标签', assignee: '负责人', author: '作者', iteration: '迭代', milestone: '里程碑' }[k])}: ${esc(v === NONE ? '无' : (k === 'priority' ? `priority:${v}` : v))} <button data-bclear="${k}">×</button></span>`).join('');
     const summary = p.group === 'status' ? columns(items).map((c) => `<span class="sum ${c.over ? 'over' : ''}" style="--col:${c.color ? COLOR_VAR(c.color) : 'var(--axis)'}"><i></i>${esc(c.label)} <b>${c.items.length}</b>${c.limit ? `<span class="muted">/${c.limit}</span>` : ''}</span>`).join('') : '';
     return `<div class="board-toolbar">
       <div class="seg" data-bpref="group"><span class="seg-label">分组</span>${Object.entries(GROUPS).map(([k, l]) => `<button class="${p.group === k ? 'on' : ''}" data-val="${k}">${l}</button>`).join('')}</div>
@@ -162,7 +162,7 @@
     <div class="board-filters">
       <input type="search" data-bfilter="q" placeholder="搜索编号 / 标题 / 备注" value="${esc(f.q)}">
       ${sel('state', [['open', '只看开放'], ['closed', '只看已关闭']], f.state, '开放 + 最近关闭')}
-      ${sel('priority', d.facets.priorities, f.priority, '全部优先级', '未设置')}${sel('area', d.facets.areas || [], f.area, '全部区域', '无区域')}
+      ${sel('priority', d.facets.priorities.map((x) => [x, `priority:${x}`]), f.priority, '全部优先级', '未设置')}${sel('area', d.facets.areas || [], f.area, '全部区域', '无区域')}
       ${sel('source', d.facets.sources || [], f.source, '全部来源', '无来源')}${sel('channel', d.facets.channels || [], f.channel, '全部渠道', '无渠道')}
       ${sel('type', d.facets.types || [], f.type, '全部类型', '无类型')}${sel('label', d.facets.labels, f.label, '全部标签', '无标签')}
       ${sel('assignee', d.facets.assignees, f.assignee, '全部负责人', '未指派')}${sel('author', d.facets.authors, f.author, '全部作者')}
