@@ -2,7 +2,7 @@ import io
 import json
 import unittest
 import zipfile
-from gsb.reports import playwright, junit, parse_report_zip, artifact_layer
+from gsb.reports import playwright, junit, parse_report_zip, artifact_layer, MAX_ARCHIVE_ENTRIES
 from gsb.project import channel, run_details, slim_run, build_project
 from gsb.config import Config
 
@@ -206,7 +206,7 @@ class ReportsTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', json.dumps(parsed))
 
     def test_archive_limit(self):
-        with self.assertRaises(ValueError): parse_report_zip(archive({f'{i}.txt':'x' for i in range(3001)}))
+        with self.assertRaises(ValueError): parse_report_zip(archive({f'{i}.txt':'x' for i in range(MAX_ARCHIVE_ENTRIES + 1)}))
 
     def test_layer_and_channel(self):
         self.assertEqual([artifact_layer(n) for n in ('e2e-results','st-results','ut-results','other')], ['e2e','st','unit','other'])

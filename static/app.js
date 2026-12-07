@@ -1454,6 +1454,198 @@
         <div class="ngw-job-list">${rowsHtml}</div>`;
     }
 
+    // 1.5) Nightly strict pass rate + AI composite score KPIs & trend charts across visibleDays
+    const nightlyCaseScore10 = (pt) => {
+      const ms = pt?.metrics || [];
+      const pick = ms.find((m) => m.value != null && /race|held-out|judge total|rubric/i.test(m.label || ''))
+        || ms.find((m) => m.value != null && (m.unit === 'ratio' || m.unit === 'score100'));
+      if (!pick) return null;
+      const v = Number(pick.value);
+      if (!Number.isFinite(v) || v < 0) return null;
+      return pick.unit === 'ratio' ? Math.min(10, v * 10) : Math.min(10, v / 10);
+    };
+    const nightlyTrendPts = visibleDays.map((dy) => {
+      const r = runByDay.get(dy);
+      const e2eRec = (STATE.e2e?.records || []).find((er) => er?.status === 'ready' && er.reports?.length && (
+        (r?.run_id && String(er.run_id) === String(r.run_id))
+        || (!r?.run_id && ownBranch(er) && er.event === 'schedule' && scoreDay(er.created_at) === dy)
+      )) || null;
+      let mPassed = 0, mFlaky = 0, mFailed = 0, mSkipped = 0;
+      for (const rep of e2eRec?.reports || []) {
+        mPassed += Number(rep.totals?.passed) || 0;
+        mFlaky += Number(rep.totals?.flaky) || 0;
+        mFailed += Number(rep.totals?.failed) || 0;
+        mSkipped += Number(rep.totals?.skipped) || 0;
+      }
+      let rPassed = 0, rFailed = 0, rSkipped = 0, aiAnom = 0;
+      const aiVals = [];
+      for (const c of realCases) {
+        const pt = c.byDay.get(dy);
+        if (!pt) continue;
+        if (pt.delivery === 'passed') rPassed += 1;
+        else if (pt.delivery === 'failed') rFailed += 1;
+        else rSkipped += 1;
+        if (pt.delivery === 'failed' || ['error', 'failed'].includes(pt.quality_status)) aiAnom += 1;
+        const sc = nightlyCaseScore10(pt);
+        if (sc != null) aiVals.push(sc);
+      }
+      const passed = mPassed + rPassed, flaky = mFlaky, failed = mFailed + rFailed, skipped = mSkipped + rSkipped;
+      const executed = passed + flaky + failed;
+      const realExec = rPassed + rFailed;
+      return {
+        day: dy, run_id: r?.run_id || e2eRec?.run_id || '',
+        passed, flaky, failed, skipped, executed,
+        mockedTotal: mPassed + mFlaky + mFailed, mockedPassed: mPassed,
+        realTotal: realExec, realPassed: rPassed,
+        passRate: executed > 0 ? (passed / executed) * 100 : null,
+        aiAvg: aiVals.length ? aiVals.reduce((a, b) => a + b, 0) / aiVals.length : null,
+        aiScored: aiVals.length, aiTotal: realExec + rSkipped, aiAnom,
+        realDeliveryRate: realExec > 0 ? (rPassed / realExec) * 100 : null,
+      };
+    });
+    const activePt = nightlyTrendPts.find((p) => p.day === activeDay && p.passRate != null) || [...nightlyTrendPts].reverse().find((p) => p.passRate != null) || null;
+    const activeIdx = activePt ? nightlyTrendPts.findIndex((p) => p.day === activePt.day) : -1;
+    const prevPt = activeIdx > 0 ? [...nightlyTrendPts.slice(0, activeIdx)].reverse().find((p) => p.passRate != null) || null : null;
+    const activeAiPt = nightlyTrendPts.find((p) => p.day === activeDay && p.aiAvg != null) || [...nightlyTrendPts].reverse().find((p) => p.aiAvg != null) || null;
+    const activeAiIdx = activeAiPt ? nightlyTrendPts.findIndex((p) => p.day === activeAiPt.day) : -1;
+    const prevAiPt = activeAiIdx > 0 ? [...nightlyTrendPts.slice(0, activeAiIdx)].reverse().find((p) => p.aiAvg != null) || null : null;
+    let nightlyTrendHtml = '';
+    if (nightlyTrendPts.some((p) => p.passRate != null || p.aiAvg != null)) {
+      const W = 640, H = 196, L = 44, R = 16, T = 18, B = 32;
+      const plotW = W - L - R, plotH = H - T - B, cnt = nightlyTrendPts.length;
+      const step = plotW / Math.max(cnt, 1), barW = Math.max(8, Math.min(26, step * 0.56));
+      const xs = nightlyTrendPts.map((_, i) => L + step * (i + 0.5));
+      const yPct = (v) => T + ((100 - Math.max(0, Math.min(100, v))) / 100) * plotH;
+      const maxCases = Math.max(...nightlyTrendPts.map((p) => p.executed), 1);
+      const grid = [0, 50, 100].map((v) => {
+        const y = yPct(v).toFixed(1);
+        return `<line class="ue2e-grid" x1="${L}" y1="${y}" x2="${W - R}" y2="${y}"/><text class="ue2e-axis-txt" x="${L - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${v}%</text>`;
+      }).join('');
+      const bars = nightlyTrendPts.map((p, i) => {
+        const x0 = (xs[i] - barW / 2).toFixed(1);
+        const hi = p.day === activeDay ? `<rect class="ue2e-slot-active" x="${(xs[i] - step / 2).toFixed(1)}" y="${T}" width="${step.toFixed(1)}" height="${plotH}" rx="4"/>` : '';
+        if (!p.executed) return `${hi}<rect class="ue2e-bar-empty" x="${x0}" y="${(T + plotH - 6).toFixed(1)}" width="${barW.toFixed(1)}" height="6" rx="1"/>`;
+        let passH = (p.passed / maxCases) * plotH;
+        const flakyH = p.flaky > 0 ? Math.max(4, (p.flaky / maxCases) * plotH) : 0;
+        const failH = p.failed > 0 ? Math.max(4, (p.failed / maxCases) * plotH) : 0;
+        const totalH = (p.executed / maxCases) * plotH;
+        if (passH > 0) passH = Math.max(2, totalH - flakyH - failH);
+        let curY = T + plotH;
+        const segs = [['ue2e-bar-pass', passH], ['ue2e-bar-flaky', flakyH], ['ue2e-bar-fail', failH]].map(([cls, h]) => {
+          if (h <= 0) return '';
+          curY -= h;
+          return `<rect class="${cls}" x="${x0}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1"/>`;
+        }).join('');
+        return hi + segs;
+      }).join('');
+      let lineD = '', started = false, lastRate = null;
+      const dots = [], hits = [], xLabels = [];
+      const labelEvery = cnt > 10 ? 2 : 1;
+      nightlyTrendPts.forEach((p, i) => {
+        const cx = xs[i], rate = p.passRate;
+        const dropped = rate != null && lastRate != null && (lastRate - rate) >= 5;
+        const tipTxt = [
+          `${p.day}${p.run_id ? ` · Run #${p.run_id}` : ''}`,
+          rate != null ? `严格通过率：${rate === 100 ? '100%' : `${rate.toFixed(1)}%`}（首次通过 ${p.passed}/${p.executed}）` : '当日无用例执行数据',
+          p.executed ? `PASS ${p.passed} · FLAKY ${p.flaky} · FAIL ${p.failed}${p.mockedTotal && p.realTotal ? `（Mocked ${p.mockedPassed}/${p.mockedTotal} · Real ${p.realPassed}/${p.realTotal}）` : ''}` : '',
+          '点击切换到该日快照',
+        ].filter(Boolean).join('\n');
+        if (rate != null) {
+          const cy = yPct(rate);
+          lineD += `${started ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+          started = true;
+          if (dropped) dots.push(`<circle class="ue2e-dot-reg-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7.5"/>`);
+          dots.push(`<circle class="ue2e-dot-rate${dropped ? ' regressed' : ''}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8"/>`);
+          if (i === cnt - 1 || p.day === activeDay || dropped || cnt <= 7) {
+            const lbl = rate === 100 ? '100%' : `${rate.toFixed(1)}%`;
+            dots.push(`<text class="ue2e-val-lbl${dropped ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 8).toFixed(1)}" text-anchor="middle">${lbl}</text>`);
+          }
+          lastRate = rate;
+        } else started = false;
+        if (i % labelEvery === 0 || i === cnt - 1) {
+          xLabels.push(`<text class="ue2e-axis-txt" x="${cx.toFixed(1)}" y="${H - 10}" text-anchor="middle">${esc(p.day.slice(5, 10))}</text>`);
+        }
+        hits.push(`<rect class="ue2e-hit" data-ngw-day="${esc(p.day)}" x="${(cx - step / 2).toFixed(1)}" y="${T}" width="${step.toFixed(1)}" height="${plotH}"${tip(tipTxt)}><title>${esc(tipTxt)}</title></rect>`);
+      });
+
+      // Right chart: Nightly AI composite score (0-10) & Real E2E delivery pass rate (0-100%)
+      const R2 = 42, plotW2 = W - L - R2, step2 = plotW2 / Math.max(cnt, 1);
+      const xs2 = nightlyTrendPts.map((_, i) => L + step2 * (i + 0.5));
+      const ySc = (v) => T + ((10 - Math.max(0, Math.min(10, v))) / 10) * plotH;
+      const aiGrid = [0, 5, 10].map((v, idx) => {
+        const y = ySc(v).toFixed(1);
+        return `<line class="ue2e-grid" x1="${L}" y1="${y}" x2="${W - R2}" y2="${y}"/><text class="ue2e-axis-txt ue2e-y-left" x="${L - 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${v}</text><text class="ue2e-axis-txt ue2e-y-right" x="${W - R2 + 7}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="start">${idx * 50}%</text>`;
+      }).join('');
+      let aiLine = '', dlLine = '', dlStarted = false, lastAi = null;
+      const aiPts = [], aiDots = [], aiHits = [], aiXLabels = [], aiBg = [];
+      nightlyTrendPts.forEach((p, i) => {
+        const cx = xs2[i], ai = p.aiAvg, dl = p.realDeliveryRate;
+        if (p.day === activeDay) aiBg.push(`<rect class="ue2e-slot-active" x="${(cx - step2 / 2).toFixed(1)}" y="${T}" width="${step2.toFixed(1)}" height="${plotH}" rx="4"/>`);
+        const aiDrop = ai != null && lastAi != null && (lastAi - ai) >= 0.5;
+        const tipTxt = [
+          `${p.day}${p.run_id ? ` · Run #${p.run_id}` : ''}`,
+          ai != null ? `Nightly AI 综合均分：${ai.toFixed(2)} / 10（已评分 ${p.aiScored}/${p.aiTotal} 场景 · 异常 ${p.aiAnom}）` : '当日无 AI 评分数据',
+          dl != null ? `Real E2E 交付通过率：${dl === 100 ? '100%' : `${dl.toFixed(1)}%`}（${p.realPassed}/${p.realTotal}）` : '',
+          '点击切换到该日快照',
+        ].filter(Boolean).join('\n');
+        if (dl != null) {
+          const cy = yPct(dl);
+          dlLine += `${dlStarted ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+          dlStarted = true;
+          aiDots.push(`<circle class="ue2e-dot-cp" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.2"/>`);
+        } else dlStarted = false;
+        if (ai != null) {
+          const cy = ySc(ai);
+          aiLine += `${aiPts.length ? 'L' : 'M'}${cx.toFixed(1)},${cy.toFixed(1)} `;
+          aiPts.push([cx, cy]);
+          if (aiDrop) aiDots.push(`<circle class="ue2e-dot-reg-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7.5"/>`);
+          aiDots.push(`<circle class="ue2e-dot-ai${aiDrop ? ' regressed' : ''}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8"/>`);
+          if (i === cnt - 1 || p.day === activeDay || aiDrop || cnt <= 7) {
+            aiDots.push(`<text class="ue2e-val-lbl${aiDrop ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 8).toFixed(1)}" text-anchor="middle">${ai.toFixed(2)}</text>`);
+          }
+          lastAi = ai;
+        }
+        if (i % labelEvery === 0 || i === cnt - 1) {
+          aiXLabels.push(`<text class="ue2e-axis-txt" x="${cx.toFixed(1)}" y="${H - 10}" text-anchor="middle">${esc(p.day.slice(5, 10))}</text>`);
+        }
+        aiHits.push(`<rect class="ue2e-hit" data-ngw-day="${esc(p.day)}" x="${(cx - step2 / 2).toFixed(1)}" y="${T}" width="${step2.toFixed(1)}" height="${plotH}"${tip(tipTxt)}><title>${esc(tipTxt)}</title></rect>`);
+      });
+      const baseY2 = (T + plotH).toFixed(1);
+      const aiArea = aiPts.length > 1 ? `${aiPts.map(([x, y], idx) => `${idx ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')} L${aiPts[aiPts.length - 1][0].toFixed(1)},${baseY2} L${aiPts[0][0].toFixed(1)},${baseY2} Z` : '';
+
+      const tone = !activePt ? '' : activePt.passRate === 100 ? 'good' : activePt.failed ? 'bad' : 'warn';
+      const kpiSub = !activePt ? '暂无可用 Nightly 用例数据'
+        : `首次通过 ${n(activePt.passed)} / ${n(activePt.executed)} · ${n(activePt.failed)} FAIL · ${n(activePt.flaky)} FLAKY`
+          + (activePt.mockedTotal && activePt.realTotal ? `（Mocked ${n(activePt.mockedPassed)}/${n(activePt.mockedTotal)} · Real ${n(activePt.realPassed)}/${n(activePt.realTotal)}）` : '');
+      const aiTone = !activeAiPt ? '' : activeAiPt.aiAvg >= 8 ? 'good' : activeAiPt.aiAvg >= 6 ? 'warn' : 'bad';
+      const aiSub = !activeAiPt ? '所选窗口内暂无 Real E2E AI 评分'
+        : `${activeAiPt.day} · 已评分 ${n(activeAiPt.aiScored)} 场景 · 异常 ${n(activeAiPt.aiAnom)}（DRB / TC / PUCT）`;
+      nightlyTrendHtml = `<div class="ngw-kpis">
+        <div class="card ngw-rate-kpi">
+          <div class="label"><span>Nightly 严格通过率</span>${ue2eDelta(activePt?.passRate ?? null, prevPt?.passRate ?? null, { suffix: '%' })}</div>
+          <div class="value ${tone ? `${tone}-text` : ''}">${activePt?.passRate != null ? pct(activePt.passRate) : '—'}</div>
+          <div class="foot">${esc(activePt?.day || activeDay || '—')} · ${esc(kpiSub)}</div>
+        </div>
+        <div class="card ngw-rate-kpi">
+          <div class="label"><span>Nightly AI 综合均分</span>${ue2eDelta(activeAiPt?.aiAvg ?? null, prevAiPt?.aiAvg ?? null, { digits: 2 })}</div>
+          <div class="value ${aiTone ? `${aiTone}-text` : ''}">${activeAiPt?.aiAvg != null ? `${activeAiPt.aiAvg.toFixed(2)}<small> / 10</small>` : '—'}</div>
+          <div class="foot">${esc(aiSub)}</div>
+        </div>
+      </div>
+      <div class="ue2e-charts-grid">
+        <div class="card ngw-trend-card">
+          <div class="ngw-trend-head"><strong>Nightly 严格通过率趋势（近 ${n(range)} 天）</strong><span class="muted">点击柱子切换日期快照</span></div>
+          <div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Nightly 严格通过率趋势">${grid}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${bars}${lineD ? `<path class="ue2e-line-rate" d="${lineD}"/>` : ''}${dots.join('')}${xLabels.join('')}${hits.join('')}</svg></div>
+          <div class="legend ue2e-legend"><span><i style="background:var(--good)"></i>PASS 首次通过</span><span><i style="background:var(--warning)"></i>FLAKY 重试通过</span><span><i style="background:var(--critical)"></i>FAIL 失败</span><span><i style="background:var(--s1)"></i>严格通过率 %</span></div>
+        </div>
+        <div class="card ngw-trend-card">
+          <div class="ngw-trend-head"><strong>Nightly AI 综合均分趋势（近 ${n(range)} 天）</strong><span class="muted">左轴 AI 均分（0–10）· 右轴 交付通过率</span></div>
+          ${aiPts.length ? `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Nightly AI 综合均分趋势">${aiGrid}${aiBg.join('')}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R2}" y2="${T + plotH}"/>${aiArea ? `<path class="ue2e-area-ai" d="${aiArea}"/>` : ''}${dlLine ? `<path class="ue2e-line-cp" d="${dlLine}"/>` : ''}${aiLine ? `<path class="ue2e-line-ai" d="${aiLine}"/>` : ''}${aiDots.join('')}${aiXLabels.join('')}${aiHits.join('')}</svg></div>
+          <div class="legend ue2e-legend"><span><i style="background:var(--s1)"></i>AI 综合均分（左轴 0–10）</span><span><i style="background:var(--s3)"></i>Real E2E 交付通过率（右轴 0–100%）</span></div>` : '<div class="empty">所选窗口内暂无 Nightly AI 评分数据</div>'}
+        </div>
+      </div>`;
+    }
+
     return `${html}<div class="ngw-board">
       <div class="card ngw-cal">
         <div class="ngw-cal-top">
@@ -1462,6 +1654,7 @@
         </div>
         <div class="ngw-day-strip">${dayStripHtml}</div>
       </div>
+      ${nightlyTrendHtml}
       <div class="card ngw-wall">
         <div class="ngw-wall-head">
           <div class="ngw-wall-title"><h3>${esc(activeDay || '最新')} 全景健康墙</h3>${wallSummaryBadge}</div>
@@ -2200,16 +2393,61 @@
     for (const run of data?.recent_runs || []) add(run);
     return info;
   }
+  function realE2eTotalsByRun() {
+    const td = lineSection(STATE.snap, 'tests')?.data;
+    const byRun = new Map();
+    if (!td) return byRun;
+    const tables = [...(td.summary_table_history || []), ...(td.summary_tables || [])].filter((r) => r?.run_id && r?.table && (r.table?.group?.key || '') !== 'merge');
+    for (const item of tables) {
+      const rid = String(item.run_id);
+      if (byRun.has(rid)) continue;
+      const t = item.totals;
+      if (t && Number(t.tests) > 0) {
+        byRun.set(rid, { tests: Number(t.tests) || 0, passed: Number(t.passed) || 0, failed: Number(t.failed) || 0, flaky: Number(t.flaky) || 0, skipped: Number(t.skipped) || 0 });
+      } else {
+        const statusKey = summaryColumn(item.table, 'status', 'status');
+        const c = { tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
+        for (const row of item.table.rows || []) {
+          const st = String(row[statusKey] || '').toLowerCase();
+          c.tests += 1;
+          if (st === 'passed') c.passed += 1;
+          else if (st === 'flaky') c.flaky += 1;
+          else if (st === 'skipped') c.skipped += 1;
+          else c.failed += 1;
+        }
+        if (c.tests > 0) byRun.set(rid, c);
+      }
+    }
+    const shByRun = new Map();
+    for (const pts of Object.values(td.score_history || {})) {
+      for (const pt of pts || []) {
+        const rid = String(pt.run_id || '');
+        if (!rid || byRun.has(rid)) continue;
+        const c = shByRun.get(rid) || { tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
+        c.tests += 1;
+        if (pt.delivery === 'passed') c.passed += 1;
+        else if (pt.delivery === 'failed') c.failed += 1;
+        else c.skipped += 1;
+        shByRun.set(rid, c);
+      }
+    }
+    for (const [rid, c] of shByRun) byRun.set(rid, c);
+    return byRun;
+  }
   function e2eRuns() {
     const info = lineRunInfo();
+    const realByRun = realE2eTotalsByRun();
     return e2eRecords().map((record) => {
-      const totals = { tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
-      for (const report of record.reports || []) for (const key of Object.keys(totals)) totals[key] += Number(report.totals?.[key]) || 0;
+      const mockedTotals = { tests: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 };
+      for (const report of record.reports || []) for (const key of Object.keys(mockedTotals)) mockedTotals[key] += Number(report.totals?.[key]) || 0;
+      const realTotals = realByRun.get(String(record.run_id)) || null;
+      const totals = { ...mockedTotals };
+      if (realTotals) for (const key of Object.keys(totals)) totals[key] += realTotals[key] || 0;
       const executed = totals.tests - totals.skipped, run = info.get(String(record.run_id));
       // quality.json in the artifact: AI judge scores and checkpoints, absent until a run publishes them.
       const quality = record.quality && typeof record.quality === 'object' ? record.quality : null;
       const checkpoints = quality?.checkpoints || {};
-      return { record, totals, executed, quality, passRate: executed > 0 ? (totals.passed / executed) * 100 : null, ...beijingParts(record.created_at),
+      return { record, totals, mockedTotals, realTotals, executed, quality, passRate: executed > 0 ? (totals.passed / executed) * 100 : null, ...beijingParts(record.created_at),
         aiAvg: typeof quality?.ai?.avg === 'number' ? quality.ai.avg : null,
         cpRate: Number(checkpoints.total) > 0 ? (Number(checkpoints.passed) / Number(checkpoints.total)) * 100 : null,
         branch: record.branch || run?.branch || '', sha: record.sha || run?.sha || '', event: record.event || run?.event || '',
@@ -2386,12 +2624,16 @@
       const x0 = (xs[i] - barW / 2).toFixed(1);
       const pass = r.totals.passed, flaky = r.totals.flaky, fail = r.totals.failed;
       if (!pass && !flaky && !fail) return `<rect class="ue2e-bar-empty" x="${x0}" y="${(T + plotH - 8).toFixed(1)}" width="${barW.toFixed(1)}" height="8" rx="2"/>`;
+      let passH = (pass / maxCases) * plotH;
+      const flakyH = flaky > 0 ? Math.max(4, (flaky / maxCases) * plotH) : 0;
+      const failH = fail > 0 ? Math.max(4, (fail / maxCases) * plotH) : 0;
+      const totalH = (pass + flaky + fail) / maxCases * plotH;
+      if (passH > 0) passH = Math.max(2, totalH - flakyH - failH);
       let cursor = T + plotH;
-      return [['ue2e-bar-pass', pass], ['ue2e-bar-flaky', flaky], ['ue2e-bar-fail', fail]].map(([cls, value]) => {
-        const h = (value / maxCases) * plotH;
+      return [['ue2e-bar-pass', passH], ['ue2e-bar-flaky', flakyH], ['ue2e-bar-fail', failH]].map(([cls, h]) => {
         if (h <= 0) return '';
         cursor -= h;
-        return `<rect class="${cls}" x="${x0}" y="${cursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2"/>`;
+        return `<rect class="${cls}" x="${x0}" y="${cursor.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1"/>`;
       }).join('');
     }).join('');
     let line = '', started = false, prevRate = null;
@@ -2404,7 +2646,7 @@
       const tipText = [
         `${r.day}${r.time ? ` ${r.time}` : ''}${r.branch ? ` · ${r.branch}` : ''}`,
         rate != null ? `严格通过率：${rate.toFixed(1)}%${delta}` : '无有效用例执行数据',
-        `PASS ${r.totals.passed} · FLAKY ${r.totals.flaky} · FAIL ${r.totals.failed}（共 ${r.executed}/${r.totals.tests}，跳过 ${r.totals.skipped}）`,
+        `PASS ${r.totals.passed} · FLAKY ${r.totals.flaky} · FAIL ${r.totals.failed}（共 ${r.executed}/${r.totals.tests}，跳过 ${r.totals.skipped}${r.realTotals ? ` · 含 Real E2E ${r.realTotals.passed}/${r.realTotals.tests}` : ''}）`,
         `run #${r.record.run_id}${sameDay && sameDay.count > 1 ? `（当日第 ${sameDay.indices.indexOf(i) + 1}/${sameDay.count} 次）` : ''} · 点击切换查看该次`,
       ].join('\n');
       if (rate != null) {
@@ -2414,7 +2656,8 @@
         if (dropped) dots.push(`<circle class="ue2e-dot-reg-halo" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8"/>`);
         dots.push(`<circle class="ue2e-dot-rate${dropped ? ' regressed' : ''}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2"/>`);
         if ((intraStep >= 26 && count <= 12) || i === count - 1 || dropped) {
-          dots.push(`<text class="ue2e-val-lbl${dropped ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 9).toFixed(1)}" text-anchor="middle">${rate.toFixed(0)}%</text>`);
+          const rateTxt = rate === 100 ? '100%' : `${rate.toFixed(1)}%`;
+          dots.push(`<text class="ue2e-val-lbl${dropped ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 9).toFixed(1)}" text-anchor="middle">${rateTxt}</text>`);
         }
         prevRate = rate;
       } else started = false;
@@ -2425,10 +2668,121 @@
     return `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="按次 E2E 严格通过率与结果分布趋势">${grid}${bands}${activeSlot}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${bars}${line ? `<path class="ue2e-line-rate" d="${line}"/>` : ''}${dots.join('')}${axis}${singleNote}${hits.join('')}</svg></div>
       <div class="legend ue2e-legend"><span><i style="background:var(--good)"></i>PASS 首次通过</span><span><i style="background:var(--warning)"></i>FLAKY 重试后通过</span><span><i style="background:var(--critical)"></i>FAIL 失败 / 超时</span><span><i style="background:var(--s1)"></i>严格通过率 %（红圈 = 单次较上次退化 ≥ 5%）</span></div>`;
   }
+  // Build 0–10 composite AI quality trend from Real E2E (BiomniBench-DA, DeepResearchBench,
+  // Research Team, PUCT Compression, Playwright Real) when e2e-results has no quality.json.
+  function ue2eRealQualityRuns(d, lineRef, rangeDays) {
+    if (!d) return [];
+    const ownBranch = (r) => !lineRef || !r?.branch || r.branch === lineRef;
+    const norm10 = (val, hint = '') => {
+      const num = Number(val);
+      if (!Number.isFinite(num) || num < 0) return null;
+      if (hint === 'ratio') return Math.min(10, num * 10);
+      if (hint === 'score100') return Math.min(10, num / 10);
+      if (num <= 1) return num * 10;
+      if (num <= 10) return num;
+      return Math.min(10, num / 10);
+    };
+    const metricScore10 = (pt) => {
+      const ms = pt?.metrics || [];
+      const pick = ms.find((m) => m.value != null && /race|held-out|judge total|rubric/i.test(m.label || ''))
+        || ms.find((m) => m.value != null && (m.unit === 'ratio' || m.unit === 'score100'));
+      return pick ? norm10(pick.value, pick.unit) : null;
+    };
+    // Index score_history by run_id and by Beijing day for enrichment & Nightly points.
+    const shByRun = new Map();
+    const shByDay = new Map();
+    const scoreRunBranch = new Map((d.score_runs || []).map((r) => [String(r.run_id), r.branch || '']));
+    for (const [caseName, pts] of Object.entries(d.score_history || {})) {
+      for (const pt of pts || []) {
+        const rid = String(pt.run_id || '');
+        const branch = scoreRunBranch.get(rid) || '';
+        if (branch && lineRef && branch !== lineRef) continue;
+        const bp = beijingParts(pt.created_at);
+        if (!bp.day) continue;
+        const item = { caseName, pt, score10: metricScore10(pt), day: bp.day, time: bp.time, created_at: pt.created_at, run_id: pt.run_id, branch: branch || lineRef };
+        if (rid) {
+          if (!shByRun.has(rid)) shByRun.set(rid, []);
+          shByRun.get(rid).push(item);
+        }
+        if (!shByDay.has(bp.day)) shByDay.set(bp.day, []);
+        shByDay.get(bp.day).push(item);
+      }
+    }
+    const runs = [];
+    const coveredRuns = new Set();
+    const tables = [...(d.summary_table_history || []), ...(d.summary_tables || [])].filter((r) => r?.table && ownBranch(r) && (r.table?.group?.key || '') !== 'merge');
+    for (const item of tables) {
+      const rid = String(item.run_id || '');
+      if (rid && coveredRuns.has(rid)) continue;
+      if (rid) coveredRuns.add(rid);
+      const bp = beijingParts(item.created_at);
+      if (!bp.day) continue;
+      const caseKey = summaryColumn(item.table, 'case', 'case');
+      const statusKey = summaryColumn(item.table, 'status', 'status');
+      const scoreKey = summaryColumn(item.table, 'score', 'score');
+      const shMap = new Map((shByRun.get(rid) || shByDay.get(bp.day) || []).map((x) => [x.caseName, x]));
+      const scores = [];
+      let total = 0, passed = 0, anomalies = 0;
+      for (const row of item.table.rows || []) {
+        const rawCase = String(row[caseKey] || '').trim();
+        const st = String(row[statusKey] || '').toLowerCase();
+        total += 1;
+        if (st === 'passed') passed += 1;
+        else if (st && st !== 'skipped') anomalies += 1;
+        let sc = null;
+        const rawScore = String(row[scoreKey] || '').trim();
+        if (rawScore && !/^(?:n\/a|na|null|none|[-—])$/i.test(rawScore)) {
+          const m = rawScore.match(/-?\d+(?:\.\d+)?/);
+          if (m) sc = norm10(Number(m[0]), /^PUCT|^DRB-/i.test(rawCase) ? 'ratio' : 'score100');
+        }
+        if (sc == null && shMap.has(rawCase)) {
+          const shItem = shMap.get(rawCase);
+          sc = shItem.score10;
+          if (['error', 'failed'].includes(shItem.pt?.quality_status)) anomalies += 1;
+        }
+        if (sc != null) scores.push(sc);
+      }
+      if (!scores.length && !total) continue;
+      const aiAvg = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
+      const cpRate = total ? (passed / total) * 100 : null;
+      runs.push({
+        day: bp.day, time: bp.time, branch: item.branch || lineRef || '', created_at: item.created_at,
+        aiAvg, cpRate, anomalies, isRealQuality: true,
+        quality: { ai: { avg: aiAvg, scored: scores.length, total }, checkpoints: { passed, total } },
+        record: { artifact_id: `real-${rid || bp.day}`, run_id: item.run_id || bp.day, created_at: item.created_at },
+      });
+    }
+    for (const [rid, items] of shByRun) {
+      if (coveredRuns.has(rid)) continue;
+      const first = items[0];
+      const scores = items.map((x) => x.score10).filter((v) => v != null);
+      const total = items.length;
+      const passed = items.filter((x) => x.pt?.delivery === 'passed').length;
+      const anomalies = items.filter((x) => x.pt?.delivery === 'failed' || ['error', 'failed'].includes(x.pt?.quality_status)).length;
+      if (!scores.length && !total) continue;
+      const aiAvg = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null;
+      const cpRate = total ? (passed / total) * 100 : null;
+      runs.push({
+        day: first.day, time: first.time, branch: first.branch || lineRef || '', created_at: first.created_at,
+        aiAvg, cpRate, anomalies, isRealQuality: true,
+        quality: { ai: { avg: aiAvg, scored: scores.length, total }, checkpoints: { passed, total } },
+        record: { artifact_id: `real-${rid}`, run_id: first.run_id, created_at: first.created_at },
+      });
+    }
+    runs.sort((a, b) => (Date.parse(a.created_at || '') - Date.parse(b.created_at || '')) || String(a.record.run_id).localeCompare(String(b.record.run_id)));
+    if (rangeDays > 0) {
+      const daysDesc = [...new Set(runs.map((r) => r.day))].sort().reverse().slice(0, rangeDays);
+      const allow = new Set(daysDesc);
+      return runs.filter((r) => allow.has(r.day));
+    }
+    return runs;
+  }
   function ue2eScoreTrendChart(runsAsc, current) {
     if (!runsAsc.some((r) => r.aiAvg != null || r.cpRate != null)) {
       return `<div class="empty">还没有 AI 评分或检查点数据。e2e-results 产物内附带 <code>quality.json</code>（逐用例 <code>cases[].score / checkpoints</code> 或运行级 <code>ai.avg / checkpoints</code>）后，采集会自动汇总并在本图绘制。</div>`;
     }
+    const isReal = runsAsc.some((r) => r.isRealQuality);
+    const cpName = isReal ? '交付通过率' : '检查点通过率';
     const W = 640, H = 246, L = 42, R = 44, T = 18, B = 42;
     const plotW = W - L - R, plotH = H - T - B, count = runsAsc.length;
     const { xs, hitRanges, dayBands, intraStep } = ue2eClusterLayout(runsAsc, L, plotW);
@@ -2448,8 +2802,8 @@
       const tipText = [
         `${r.day}${r.time ? ` ${r.time}` : ''}${r.branch ? ` · ${r.branch}` : ''}`,
         ai != null ? `AI 综合均分：${ai.toFixed(2)} / 10（${r.quality.ai.scored}/${r.quality.ai.total} 个用例有评分）${prevAi != null ? `（较上次 ${ai - prevAi >= 0 ? '+' : ''}${(ai - prevAi).toFixed(2)}）` : ''}` : 'AI 均分：—',
-        cp != null ? `检查点通过率：${cp.toFixed(1)}%（${r.quality.checkpoints.passed}/${r.quality.checkpoints.total}）${prevCp != null ? `（较上次 ${cp - prevCp >= 0 ? '+' : ''}${(cp - prevCp).toFixed(1)}%）` : ''}` : '检查点：—',
-        `run #${r.record.run_id}${sameDay && sameDay.count > 1 ? `（当日第 ${sameDay.indices.indexOf(i) + 1}/${sameDay.count} 次）` : ''} · 点击切换查看该次`,
+        cp != null ? `${cpName}：${cp.toFixed(1)}%（${r.quality.checkpoints.passed}/${r.quality.checkpoints.total}）${prevCp != null ? `（较上次 ${cp - prevCp >= 0 ? '+' : ''}${(cp - prevCp).toFixed(1)}%）` : ''}` : `${cpName}：—`,
+        `run #${r.record.run_id}${sameDay && sameDay.count > 1 ? `（当日第 ${sameDay.indices.indexOf(i) + 1}/${sameDay.count} 次）` : ''}${r.isRealQuality ? '' : ' · 点击切换查看该次'}`,
       ].join('\n');
       if (cp != null) {
         const cy = yCp(cp);
@@ -2467,12 +2821,12 @@
         if ((intraStep >= 26 && count <= 12) || i === count - 1 || aiDrop) dots.push(`<text class="ue2e-val-lbl${aiDrop ? ' regressed' : ''}" x="${cx.toFixed(1)}" y="${Math.max(T + 10, cy - 9).toFixed(1)}" text-anchor="middle">${ai.toFixed(1)}</text>`);
         prevAi = ai;
       }
-      hits.push(`<rect class="ue2e-hit" data-ue2e-pick-run="${esc(r.record.artifact_id)}" x="${hx.toFixed(1)}" y="${T}" width="${hw.toFixed(1)}" height="${plotH}"${tip(tipText)}><title>${esc(tipText)}</title></rect>`);
+      hits.push(`<rect class="ue2e-hit"${r.isRealQuality ? '' : ` data-ue2e-pick-run="${esc(r.record.artifact_id)}"`} x="${hx.toFixed(1)}" y="${T}" width="${hw.toFixed(1)}" height="${plotH}"${tip(tipText)}><title>${esc(tipText)}</title></rect>`);
     });
     const baseY = (T + plotH).toFixed(1);
     const area = aiPts.length > 1 ? `${aiPts.map(([x, y], idx) => `${idx ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ')} L${aiPts[aiPts.length - 1][0].toFixed(1)},${baseY} L${aiPts[0][0].toFixed(1)},${baseY} Z` : '';
-    return `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="按次 AI 综合均分与检查点通过率趋势">${grid}${ue2eDayBandsSvg(dayBands, T, plotH)}${ue2eActiveSlot(runsAsc, current, hitRanges, T, plotH)}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${area ? `<path class="ue2e-area-ai" d="${area}"/>` : ''}${cpLine ? `<path class="ue2e-line-cp" d="${cpLine}"/>` : ''}${aiLine ? `<path class="ue2e-line-ai" d="${aiLine}"/>` : ''}${dots.join('')}${ue2eXAxis(dayBands, H)}${hits.join('')}</svg></div>
-      <div class="legend ue2e-legend"><span><i style="background:var(--s1)"></i>AI 综合均分（左轴 0–10，红圈 = 单次较上次下降 ≥ 0.5）</span><span><i style="background:var(--s3)"></i>检查点通过率（右轴 0–100%）</span></div>`;
+    return `<div class="ue2e-chart-wrap"><svg class="ue2e-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="按次 AI 综合均分与${esc(cpName)}趋势">${grid}${ue2eDayBandsSvg(dayBands, T, plotH)}${isReal ? '' : ue2eActiveSlot(runsAsc, current, hitRanges, T, plotH)}<line class="ue2e-axis" x1="${L}" y1="${T + plotH}" x2="${W - R}" y2="${T + plotH}"/>${area ? `<path class="ue2e-area-ai" d="${area}"/>` : ''}${cpLine ? `<path class="ue2e-line-cp" d="${cpLine}"/>` : ''}${aiLine ? `<path class="ue2e-line-ai" d="${aiLine}"/>` : ''}${dots.join('')}${ue2eXAxis(dayBands, H)}${hits.join('')}</svg></div>
+      <div class="legend ue2e-legend"><span><i style="background:var(--s1)"></i>AI 综合均分（左轴 0–10，红圈 = 单次较上次下降 ≥ 0.5）</span><span><i style="background:var(--s3)"></i>${esc(cpName)}（右轴 0–100%）</span></div>`;
   }
   function ue2eIssuesPanel(current, diff, loading) {
     const view = STATE.uiE2eView, cases = current?.cases;
@@ -2663,34 +3017,58 @@
       </div>
     </div>${branchBar}`;
     const ut = d?.executed?.find((e) => e.artifact.startsWith('ut'));
+    const fmtPctClean = (v) => (v == null ? '—' : v === 0 ? '0%' : v === 100 ? '100%' : `${v.toFixed(1)}%`);
+    const failRate = current.executed > 0 ? (t.failed / current.executed) * 100 : null;
+    const retryPassRate = current.executed > 0 ? ((t.passed + t.flaky) / current.executed) * 100 : null;
     const kpiItems = [
       { label: '严格通过率', tag: ue2eDelta(current.passRate, prev?.passRate ?? null, { suffix: '%' }),
-        value: current.passRate == null ? '—' : pct(current.passRate), sub: `首次通过 ${n(t.passed)} / ${n(current.executed)}${t.skipped ? ` · 跳过 ${n(t.skipped)}` : ''}`,
+        value: current.passRate == null ? '—' : pct(current.passRate), sub: `首次通过 ${n(t.passed)} / ${n(current.executed)}${current.realTotals ? `（含 Real E2E ${n(current.realTotals.passed)}/${n(current.realTotals.tests)}）` : ''}${t.skipped ? ` · 跳过 ${n(t.skipped)}` : ''}`,
         tone: current.passRate === 100 ? 'good' : t.failed ? 'bad' : current.passRate != null ? 'warn' : '' },
-      { label: '失败 / 重试通过', tag: diff.regressed.length ? badge(`+${diff.regressed.length} 退化`, 'bad') : diff.recovered.length ? badge(`${diff.recovered.length} 恢复`, 'good') : '',
-        value: `<span class="${t.failed ? 'bad-text' : ''}">${n(t.failed)}</span><small> FAIL · </small><span class="${t.flaky ? 'ue2e-flaky-text' : ''}">${n(t.flaky)}</span><small> FLAKY</small>`,
-        sub: t.failed || t.flaky ? '重试用例与失败分开统计，不计入严格通过' : '当前没有失败或重试通过的用例', tone: t.failed ? 'bad' : t.flaky ? 'warn' : 'good' },
+      { label: '失败率 / 重试通过率', tag: diff.regressed.length ? badge(`+${diff.regressed.length} 退化`, 'bad') : diff.recovered.length ? badge(`${diff.recovered.length} 恢复`, 'good') : '',
+        value: `<span class="${t.failed ? 'bad-text' : ''}">${fmtPctClean(failRate)}</span><small> 失败 · </small><span class="${retryPassRate === 100 ? 'good-text' : t.failed ? 'bad-text' : ''}">${fmtPctClean(retryPassRate)}</span><small> 重试后通过</small>`,
+        sub: `${n(t.failed)} FAIL · ${n(t.flaky)} FLAKY · 重试后通过 ${n(t.passed + t.flaky)} / ${n(current.executed)}`,
+        tone: t.failed ? 'bad' : t.flaky ? 'warn' : 'good' },
     ];
-    // Quality tiles appear once any run of this line published AI scores or checkpoints.
-    if (all.some((r) => r.quality)) {
+    // Quality tiles appear once any run of this line published AI scores or checkpoints,
+    // or synthesized from Real E2E (BiomniBench-DA / DeepResearchBench / TC & PUCT / Playwright Real).
+    const hasEmbeddedQuality = all.some((r) => r.quality);
+    const realQualityRuns = hasEmbeddedQuality ? [] : ue2eRealQualityRuns(d, line?.ref || '', Number(view.range) || 0);
+    if (hasEmbeddedQuality) {
       const cp = current.quality?.checkpoints || {};
       kpiItems.push(
-        { label: 'AI 均分', tag: ue2eDelta(current.aiAvg, prev?.aiAvg ?? null, { digits: 2 }), value: current.aiAvg == null ? '—' : current.aiAvg.toFixed(2),
+        { label: 'AI 综合均分', tag: ue2eDelta(current.aiAvg, prev?.aiAvg ?? null, { digits: 2 }), value: current.aiAvg == null ? '—' : `${current.aiAvg.toFixed(2)}<small> / 10</small>`,
           sub: `${n(current.quality?.ai?.scored ?? 0)} / ${n(current.quality?.ai?.total ?? 0)} 个用例有评分 · 满分 10`, tone: current.aiAvg == null ? '' : current.aiAvg >= 8 ? 'good' : current.aiAvg >= 6 ? 'warn' : 'bad' },
         { label: '检查点通过率', tag: ue2eDelta(current.cpRate, prev?.cpRate ?? null, { suffix: '%' }), value: current.cpRate == null ? '—' : pct(current.cpRate),
           sub: `${n(cp.passed ?? 0)} / ${n(cp.total ?? 0)} 个检查点通过`, tone: current.cpRate == null ? '' : current.cpRate === 100 ? 'good' : current.cpRate >= 80 ? 'warn' : 'bad' },
       );
+    } else if (realQualityRuns.length) {
+      const scoredRuns = realQualityRuns.filter((r) => r.aiAvg != null);
+      const latestQ = scoredRuns.at(-1) || realQualityRuns.at(-1);
+      const prevQ = scoredRuns.length > 1 ? scoredRuns.at(-2) : null;
+      kpiItems.push({
+        label: 'AI 综合均分',
+        tag: ue2eDelta(latestQ?.aiAvg ?? null, prevQ?.aiAvg ?? null, { digits: 2 }),
+        value: latestQ?.aiAvg == null ? '—' : `${latestQ.aiAvg.toFixed(2)}<small> / 10</small>`,
+        sub: `已评分 ${n(latestQ?.quality?.ai?.scored ?? 0)} 场景 · 异常 ${n(latestQ?.anomalies ?? 0)} · Real E2E 交付 ${n(latestQ?.quality?.checkpoints?.passed ?? 0)}/${n(latestQ?.quality?.checkpoints?.total ?? 0)}`,
+        tone: latestQ?.aiAvg == null ? '' : latestQ.aiAvg >= 8 ? 'good' : latestQ.aiAvg >= 6 ? 'warn' : 'bad',
+      });
     }
     kpiItems.push(
-      { label: 'E2E 用例', value: `${n(current.executed)}<small>/ ${n(t.tests)}</small>`, sub: `${n(current.record.reports?.length || 0)} 个 slice · 跳过 ${n(t.skipped)}${current.durationS != null ? ` · 运行耗时 ${dur(current.durationS)}` : ''}` },
-      { label: 'UT 最近用例', value: n(ut?.totals?.tests), sub: ut?.totals ? `${n(ut.totals.passed)} 通过 · ${n(ut.totals.failed)} 失败 · ${n(ut.totals.skipped)} 跳过` : ut ? '产物存在但没有解析出用例数' : '无产物', tone: ut?.totals?.failed ? 'bad' : ut?.totals ? 'good' : '' },
+      { label: current.realTotals ? 'E2E 总用例（Mocked + Real）' : 'Mocked E2E / UI-ST', value: `${n(current.executed)}<small>/ ${n(t.tests)}</small>`, sub: `${current.realTotals ? `Mocked ${n(current.mockedTotals.tests)} + Real ${n(current.realTotals.tests)} · ` : ''}${n(current.record.reports?.length || 0)} 个 slice · 跳过 ${n(t.skipped)}${current.durationS != null ? ` · 运行耗时 ${dur(current.durationS)}` : ''}` },
+      { label: 'UT 单元测试', value: n(ut?.totals?.tests), sub: ut?.totals ? `${n(ut.totals.passed)} 通过 · ${n(ut.totals.failed)} 失败 · ${n(ut.totals.skipped)} 跳过` : ut ? '产物存在但没有解析出用例数' : '无产物', tone: ut?.totals?.failed ? 'bad' : ut?.totals ? 'good' : '' },
     );
     const kpis = tiles(kpiItems);
     const notices = (loading ? `<div class="muted" role="status">正在读取 ${n(loading)} 份执行记录…</div>` : '') + (unreadable ? `<div class="muted" role="status">${n(unreadable)} 份执行记录暂不可读取，已展示其余可用用例。</div>` : '');
     const shownDays = new Set(desc.map((r) => r.day)).size;
+    const scoreChartRuns = hasEmbeddedQuality ? desc.slice().reverse() : realQualityRuns;
+    const scoreChartSub = hasEmbeddedQuality
+      ? `近 ${n(desc.length)} 次运行 · 左轴 AI 综合均分（0–10）· 右轴 检查点通过率 · 来源：产物 quality.json`
+      : realQualityRuns.length
+        ? `近 ${n(realQualityRuns.length)} 次 Real E2E 运行 · 左轴 AI 综合均分（0–10）· 右轴 交付通过率 · 综合 BiomniBench-DA / DRB / TC & PUCT / Playwright Real`
+        : `近 ${n(desc.length)} 次运行 · 左轴 AI 综合均分（0–10）· 右轴 检查点通过率 · 来源：产物 quality.json`;
     return wrap(sectionHead('E2E 质量看板', `已采集 ${n(all.length)} 次运行 · 覆盖 ${n(days.length)} 个执行日 · 按次展示 · 展示最近 ${n(desc.length)} 次 / ${n(shownDays)} 天`)
       + `<div class="card ue2e-hero-card">${controls}</div>${kpis}${notices}`
-      + `<div class="ue2e-charts-grid">${card('E2E 通过率与结果分布趋势（按次）', ue2ePassTrendChart(desc.slice().reverse(), current), { sub: `近 ${n(desc.length)} 次运行 · 覆盖 ${n(shownDays)} 天 · 同日按时间顺序展示，不按日平均 · Asia/Shanghai` })}${card('关键质量分数趋势（AI 均分 & 检查点）', ue2eScoreTrendChart(desc.slice().reverse(), current), { sub: `近 ${n(desc.length)} 次运行 · 左轴 AI 综合均分（0–10）· 右轴 检查点通过率 · 来源：产物 quality.json` })}</div>`
+      + `<div class="ue2e-charts-grid">${card('E2E 通过率与结果分布趋势（按次）', ue2ePassTrendChart(desc.slice().reverse(), current), { sub: `近 ${n(desc.length)} 次运行 · 覆盖 ${n(shownDays)} 天 · 同日按时间顺序展示，不按日平均 · Asia/Shanghai` })}${card('关键质量分数趋势（AI 综合均分 & 交付/检查点）', ue2eScoreTrendChart(scoreChartRuns, current), { sub: scoreChartSub })}</div>`
       + ue2eIssuesPanel(current, diff, loading)
       + ue2eMatrix(current, desc.slice(0, 14), diff, loading)
       + ue2eRunsTable(desc, current));
@@ -2713,17 +3091,17 @@
     let html = sectionState(sec, 'E2E');
     const history = e2eHistoryContent();
     html += `<nav class="ue2e-jump-nav" aria-label="E2E 页面分区导航">
+      <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
       <button type="button" data-ue2e-jump="ui-e2e">E2E 趋势</button>
       <button type="button" data-ue2e-jump="ui-e2e-issues">问题与回退</button>
       <button type="button" data-ue2e-jump="ui-e2e-matrix">用例矩阵</button>
       <button type="button" data-ue2e-jump="ui-e2e-runs">逐次概览</button>
       <button type="button" data-ue2e-jump="e2e-records"${history ? '' : ' hidden'}>Release 执行记录</button>
-      <button type="button" data-ue2e-jump="legacy-real-e2e">Nightly 门禁墙</button>
     </nav>`;
+    if (d) html += `<div id="legacy-real-e2e">${realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report)}</div>`;
     html += uiE2eSection(d);
     if (!d) return html;
     html += `<div id="e2e-records">${history}</div>`;
-    html += `<div id="legacy-real-e2e">${realScoresSection(d.executed, d.score_history, d.score_runs, d.mock_real_e2e, d.local_artifact_preview, d.score_report)}</div>`;
     return html;
   }
 
@@ -2776,10 +3154,37 @@
       ['skills-import', 'chat', 1400, [980,1010,1025,1040,1055,1070,1060,1085,1095,1110,1105,1120,1150,1180], Array(14).fill('ok')],
       ['residual-data-dir', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
     ];
+    const linuxDefs = [
+      ['installer', 'size', 840, [526,527,528,528.5,529,529.6,530,530.4,531,531.5,532,532.4,533,532.8], Array(14).fill('ok')],
+      ['backend', 'size', 1430, [912,913,914,915,916,916.5,917,918,919,920,921,921.8,922.4,922.1], Array(14).fill('ok')],
+      ['envs-template', 'size', 530, [342,342.4,342.8,343,343.2,343.5,343.8,344,344.2,344.5,344.6,344.8,345,344.9], Array(14).fill('ok')],
+      ['python', 'size', 95, [60.2,60.2,60.3,60.3,60.4,60.4,60.4,60.5,60.5,60.5,60.6,60.6,60.6,60.6], Array(14).fill('ok')],
+      ['micromamba', 'size', 25, [13.2,13.2,13.2,13.3,13.3,13.3,13.3,13.3,13.3,13.3,13.3,13.3,13.3,13.3], Array(14).fill('ok')],
+      ['install-deb', 'install', 180, [36.5,37.0,36.8,37.2,36.9,37.4,36.6,37.1,36.8,37.3,36.9,37.0,36.7,36.4], Array(14).fill('ok')],
+      ['sidecar-boot', 'first', 3750, [2890,2910,2870,2940,2920,2950,2930,2960,2980,2970,2990,3010,3040,3020], Array(14).fill('ok')],
+      ['electron-ready', 'first', 1500, [820,830,815,840,825,835,828,832,824,838,830,826,834,828], Array(14).fill('ok')],
+      ['venv-probe', 'first', 1200, [590,595,585,600,592,598,588,596,594,602,590,595,592,588], Array(14).fill('ok')],
+      ['db-migrate', 'first', 800, [295,298,292,300,296,294,299,297,295,301,296,298,294,292], Array(14).fill('ok')],
+      ['warmup-done', 'warm', 5000, [1090,1105,1095,1120,1110,1100,1115,1108,1122,1116,1104,1112,1108,1102], Array(14).fill('ok')],
+      ['window-show', 'warm', 1000, [375,380,378,382,379,384,376,381,380,385,378,382,379,377], Array(14).fill('ok')],
+      ['api-ping', 'warm', 500, [112,115,114,116,113,115,117,114,116,118,115,114,116,113], Array(14).fill('ok')],
+      ['skills-import', 'chat', 1120, [890,905,912,908,920,918,925,930,922,935,928,940,936,942], Array(14).fill('ok')],
+      ['agent-build', 'chat', 2100, [1580,1605,1595,1620,1610,1630,1625,1640,1635,1650,1645,1660,1655,1648], Array(14).fill('ok')],
+      ['skills-list', 'chat', 1400, [275,280,278,284,282,286,280,285,283,288,281,284,282,279], Array(14).fill('ok')],
+      ['first-byte', 'chat', 11200, [105,108,107,110,109,112,108,111,109,113,110,109,111,108], Array(14).fill('ok')],
+      ['model-dispatch', 'chat', 4200, [92,94,95,93,96,97,95,98,96,99,97,96,98,95], Array(14).fill('ok')],
+      ['run-enqueue', 'chat', 280, [14,15,14,16,15,16,15,16,15,17,15,16,15,15], Array(14).fill('ok')],
+      ['run-schedule', 'chat', 280, [7,8,8,8,9,9,8,9,8,9,8,9,8,8], Array(14).fill('ok')],
+      ['recording-done', 'chat', 700, [8,9,9,9,10,9,9,10,9,10,9,9,10,9], Array(14).fill('ok')],
+      ['residual-data-dir', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+      ['residual-process', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+      ['residual-port', 'uninstall', 0, Array(14).fill(0), Array(14).fill('ok')],
+    ];
     const runs = [];
     days.forEach((day, i) => {
       runs.push({ run_id: 471000 + i, created_at: `${day}T02:28:00Z`, day, machine: 'mac-arm64', gate: i % 5 === 0 ? 'release' : 'nightly', branch: 'main', rows: mkRows(macDefs, i) });
       runs.push({ run_id: 472000 + i, created_at: `${day}T03:10:00Z`, day, machine: 'win-x64', gate: i % 5 === 0 ? 'release' : 'nightly', branch: 'main', rows: mkRows(winDefs, i) });
+      runs.push({ run_id: 473000 + i, created_at: `${day}T03:45:00Z`, day, machine: 'linux-x64', gate: i % 5 === 0 ? 'release' : 'nightly', branch: 'main', rows: mkRows(linuxDefs, i) });
     });
     return { demo: true, runs };
   }
