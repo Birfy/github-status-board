@@ -115,7 +115,7 @@
       const opt = group === 'status' ? optByName[k] : group === 'priority' ? prByName[k] : null;
       const openCount = cards.filter((c) => c.state === 'open').length;
       return {
-        key: k, label: k === NONE ? noneLabel : (group === 'priority' ? (opt?.label || k) : k),
+        key: k, label: k === NONE ? noneLabel : (group === 'priority' ? priorityOptLabel(k, opt?.label) : k),
         color: opt?.color || null, limit: opt?.limit || null, description: opt?.description || '',
         over: !!(opt?.limit && openCount > opt.limit), open: openCount, items: cards,
         readonly: !DRAGGABLE.has(group),
@@ -124,7 +124,11 @@
   }
 
   // ------------------------------------------------------------ rendering: pieces
-  const priorityBadge = (p) => (p ? badge(p, PRIORITY_TONE[p] ?? '') : '');
+  const priorityOptLabel = (name, label) => {
+    const raw = label || name || '';
+    return /^priority:/i.test(raw) ? raw : `priority:${raw}`;
+  };
+  const priorityBadge = (p) => (p ? badge(`priority:${p}`, PRIORITY_TONE[p] ?? '') : '');
   const kindTag = (i) => `<span class="ktag ${i.kind}">${i.kind === 'pr' ? 'PR' : 'Issue'} #${i.number}</span>`;
   function cardHtml(i, draggable) {
     const linked = i.kind === 'issue'
@@ -177,7 +181,7 @@
     const h = B.data.history || [];
     const line = (e) => {
       const what = e.kind === 'status' ? `状态 ${esc(e.from || '未分类')} → ${esc(e.to || '未分类')}${e.reason && e.reason !== 'manual' ? ` <span class="muted">(${esc(e.reason)})</span>` : ''}`
-        : e.kind === 'priority' ? `优先级 ${esc(e.from || '无')} → ${esc(e.to || '无')}` : e.kind === 'iteration' ? `迭代 ${esc(e.from || '无')} → ${esc(e.to || '无')}`
+        : e.kind === 'priority' ? `优先级 ${esc(e.from ? `priority:${e.from}` : '无')} → ${esc(e.to ? `priority:${e.to}` : '无')}` : e.kind === 'iteration' ? `迭代 ${esc(e.from || '无')} → ${esc(e.to || '无')}`
         : e.kind === 'fields' ? `列设置：${esc((e.status_options || []).join(' / '))}` : e.kind === 'rules' ? '规则已更新' : esc(e.kind);
       return `<li><span class="muted">${ago(e.at)}</span> ${e.item ? `<code>${esc(e.item)}</code>` : ''} ${what} <span class="muted">${e.actor === 'rule' ? '自动' : '手动'}</span></li>`;
     };
@@ -241,7 +245,7 @@
       <div class="drawer-meta">${labelChips(i.labels)} ${i.assignee_names.length ? `负责人：${i.assignee_names.map(esc).join('、')}` : '<span class="muted">未指派</span>'}</div>
       <div class="field-grid">
         <label>状态<select data-dfield="status">${opts(d.fields.status.options, i.status, '未分类')}</select></label>
-        <label>优先级<select data-dfield="priority">${opts(d.fields.priority.options, i.priority, '无')}</select></label>
+        <label>优先级<select data-dfield="priority">${opts((d.fields.priority.options || []).map((o) => ({ ...o, label: priorityOptLabel(o.name, o.label) })), i.priority, '无')}</select></label>
         <label>迭代<input data-dfield="iteration" list="iteration-list-d" value="${esc(i.iteration || '')}" placeholder="如 2026-W39"><datalist id="iteration-list-d">${(d.facets.iterations || []).map((x) => `<option value="${esc(x)}">`).join('')}</datalist></label>
         <label class="wide">备注<textarea data-dfield="note" rows="2" placeholder="只保存在本浏览器">${esc(i.note || '')}</textarea></label>
       </div>
