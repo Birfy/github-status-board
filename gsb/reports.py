@@ -15,6 +15,8 @@ from .testparse import parse_run_log, COVERAGE_FILE_RE, parse_coverage_file
 from .real_e2e_definitions import combine
 
 FIELDS = ("passed", "failed", "skipped", "flaky")
+MAX_ARCHIVE_ENTRIES = 15000
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 SCORE_FILE_RE = re.compile(r"(?:^|/)(benchmark-metrics|team-metrics|evolve-metrics)\.json$", re.I)
 JOURNEY_CASE_RE = re.compile(r"\b(?:DRB-[0-9]+|BiomniBench-[A-Za-z0-9-]+|TC-E2E-01|PUCT-COMPRESS)\b")
 
@@ -335,7 +337,7 @@ def parse_report_zip(blob):
     """Choose one report family per artifact, avoiding JSON/XML/log double counts."""
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = archive.infolist()
-        if len(entries) > 3000 or sum(e.file_size for e in entries) > 160 * 1024 * 1024:
+        if len(entries) > MAX_ARCHIVE_ENTRIES or sum(e.file_size for e in entries) > MAX_ARCHIVE_BYTES:
             raise ValueError("report archive exceeds extraction budget")
         reports = {"playwright": [], "tagged": [], "junit": [], "summary": [], "log": []}
         coverage, scores, journeys = [], [], {}
@@ -404,6 +406,23 @@ def parse_report_zip(blob):
             if planned is not None and passed is not None and passed + skipped <= planned:
                 reports["tagged"].append({"tests": planned, "passed": passed, "failed": planned - passed - skipped,
                                           "skipped": skipped, "flaky": 0, "cases": []})
+        if not reports["tagged"]:
+            # Also read top-level (ut|st|e2e)/tagged/summary.json for profiles like 'merge'
+            # outside tagged.PROFILES so UT/ST/E2E totals are still reported.
+            for item in entries:
+                if re.search(r"(?:^|/)(?:ut|st|e2e)/tagged/summary\.json$", item.filename, re.I) and item.file_size <= 32 * 1024 * 1024:
+                    try:
+                        doc = json.loads(archive.read(item).decode("utf-8", "replace"))
+                    except (ValueError, OSError):
+                        continue
+                    if not isinstance(doc, dict):
+                        continue
+                    planned, passed = doc.get("planned"), doc.get("passed")
+                    skipped = doc.get("skipped") or 0
+                    if (all(isinstance(v, int) and not isinstance(v, bool) for v in (planned, passed, skipped))
+                            and planned > 0 and passed >= 0 and skipped >= 0 and passed + skipped <= planned):
+                        reports["tagged"].append({"tests": planned, "passed": passed, "failed": planned - passed - skipped,
+                                                  "skipped": skipped, "flaky": 0, "cases": []})
         for score in scores:
             details = combine(score["case"], score["family"], journeys.get(score["case"]))
             if details:
