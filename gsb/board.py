@@ -39,10 +39,10 @@ from pathlib import Path
 from .config import Config
 
 PRIORITY_OPTIONS = [
-    {"name": "P0", "label": "P0 紧急", "color": "critical"},
-    {"name": "P1", "label": "P1 高", "color": "serious"},
-    {"name": "P2", "label": "P2 中", "color": "warning"},
-    {"name": "P3", "label": "P3 低", "color": "muted"},
+    {"name": "P0", "label": "priority:P0 紧急", "color": "critical"},
+    {"name": "P1", "label": "priority:P1 高", "color": "serious"},
+    {"name": "P2", "label": "priority:P2 中", "color": "warning"},
+    {"name": "P3", "label": "priority:P3 低", "color": "muted"},
 ]
 DEFAULT_STATUS_OPTIONS = [
     {"name": "待处理", "color": "s1", "limit": None, "description": "已进入看板、还没人动手"},
