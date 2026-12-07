@@ -79,6 +79,34 @@ def _parse_ts(value: str | None) -> float:
         return 0.0
 
 
+PRIORITY_ORDER = ("P0", "P1", "P2", "P3")
+LEGACY_PRIORITY_MAP = {
+    "bug/p0": "P0",
+    "bug/p1": "P1",
+    "priority/major": "P1",
+    "bug/p2": "P2",
+    "bug/p3": "P3",
+}
+
+
+def priority_from_labels(labels: list | None) -> str | None:
+    """Derive P0..P3 from GitHub labels (`priority:P0..P3`, with legacy fallback)."""
+    found: set[str] = set()
+    for label in labels or []:
+        name = label if isinstance(label, str) else (label.get("name") if isinstance(label, dict) else None)
+        if not name:
+            continue
+        low = name.lower()
+        if low.startswith("priority:p") and low[10:] in ("0", "1", "2", "3"):
+            found.add("P" + low[10:])
+        elif low in LEGACY_PRIORITY_MAP:
+            found.add(LEGACY_PRIORITY_MAP[low])
+    for level in PRIORITY_ORDER:
+        if level in found:
+            return level
+    return None
+
+
 class BoardError(ValueError):
     """Invalid board request (bad id, unknown column, ...)."""
 
@@ -169,7 +197,7 @@ class BoardStore:
                 stored = self.state["items"].get(item["id"], {})
                 item["status"] = stored.get("status")
                 item["status_by"] = stored.get("status_by")
-                item["priority"] = stored.get("priority")
+                item["priority"] = stored.get("priority") if "priority" in stored else priority_from_labels(item.get("labels"))
                 item["iteration"] = stored.get("iteration")
                 item["note"] = stored.get("note")
                 item["order"] = stored.get("order")

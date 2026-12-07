@@ -6,6 +6,18 @@
   const itemId=/^(issue|pr):\d+$/;
   const text=(value,max)=>value==null?null:String(value).trim().slice(0,max)||null;
   const now=()=>new Date().toISOString();
+  const LEGACY_PRIORITY={'bug/p0':'P0','bug/p1':'P1','priority/major':'P1','bug/p2':'P2','bug/p3':'P3'};
+  function priorityFromLabels(labels){
+    const found=new Set();
+    for(const l of labels||[]){
+      const name=(typeof l==='string'?l:l?.name)||'';
+      const low=name.toLowerCase();
+      if(/^priority:p[0-3]$/.test(low))found.add('P'+low.slice(-1));
+      else if(LEGACY_PRIORITY[low])found.add(LEGACY_PRIORITY[low]);
+    }
+    for(const p of ['P0','P1','P2','P3'])if(found.has(p))return p;
+    return null;
+  }
   const base=()=>({version:1,repo:snapshot.repo,fields:clone(snapshot.board.fields),rules:clone(snapshot.board.rules),items:{},aliases:{},history:[]});
   function validate(doc){
     if(!doc || typeof doc!=='object' || Array.isArray(doc) || (doc.repo && doc.repo!==snapshot.repo))throw Error('文件不属于当前仓库或格式无效');
@@ -53,7 +65,8 @@
         }
       }
       if(target!==s.status){record('status',i.id,s.status,target,'rule');Object.assign(s,{status:target,status_by:by,status_at:now()});}
-      Object.assign(i,{status:s.status,status_by:s.status_by,priority:s.priority||null,iteration:s.iteration||null,note:s.note||null,order:s.order??null});
+      const priority=Object.hasOwn(s,'priority')?s.priority:(i.priority||priorityFromLabels(i.labels));
+      Object.assign(i,{status:s.status,status_by:s.status_by,priority,iteration:s.iteration||null,note:s.note||null,order:s.order??null});
       const alias=login=>Object.hasOwn(state.aliases,login)?state.aliases[login]||login:login;
       i.author_name=alias(i.author);i.assignee_names=i.assignees.map(alias);
     }
