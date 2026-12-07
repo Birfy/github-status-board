@@ -303,6 +303,13 @@ class Sync:
         row = self.history.get("runs", key[4:])
         return bool(row) and row.get("status") != "completed"
 
+    def is_gate_run(self, key):
+        """A queued Nightly or Release gate run whose jobs/reports should not starve behind PRs."""
+        if not key.startswith("run:"):
+            return False
+        row = self.history.get("runs", key[4:])
+        return bool(row) and row.get("channel") in ("daily", "release")
+
     def pending(self, count=30, priority=(), only_priority=False):
         ready = [(key, value) for key, value in self.state["pending"].items() if value["due"] <= stamp(self.now) and (not only_priority or key in priority)]
         # A run's status changes only through this queue: the run lists are read by
@@ -312,6 +319,15 @@ class Sync:
         running = [] if only_priority else sorted((item for item in ready if item[0] not in priority and self.in_flight(item[0])), key=lambda item: (item[1]["due"], item[0]))
         urgent = ([item for item in ready if item[0] in priority] + running)[:count]
         urgent_keys = {key for key, _ in urgent}
+        remaining = count - len(urgent)
+        # Prioritize recent Nightly / Release gate runs ahead of high-frequency PR / merge-queue runs
+        # so today's Nightly jobs and real-e2e-results are never trapped behind the backlog.
+        gates = [] if only_priority else sorted(
+            (item for item in ready if item[0] not in urgent_keys and self.is_gate_run(item[0])),
+            key=lambda item: -int(item[0].split(":")[1].split("-")[0]),
+        )[:min(6, remaining)]
+        urgent = urgent + gates
+        urgent_keys |= {key for key, _ in gates}
         remaining = count - len(urgent)
         rest = [item for item in ready if item[0] not in urgent_keys]
         latest = sorted(rest, key=lambda item: (not item[0].startswith("pr:"), -int(item[0].split(":")[1].split("-")[0])))[:(remaining + 1) // 2]
