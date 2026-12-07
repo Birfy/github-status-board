@@ -54,7 +54,9 @@ class BoardLabelPriorityTests(unittest.TestCase):
             public_board = BoardStore(cfg, persist=False).payload(snapshot)
             by_id = {item["id"]: item for item in public_board["items"]}
             self.assertEqual(by_id["issue:10"]["priority"], "P0")
+            self.assertEqual(by_id["issue:10"]["areas"], ["area:desktop"])
             self.assertEqual(by_id["issue:11"]["priority"], "P2")
+            self.assertIn("area:desktop", public_board["facets"]["areas"])
 
             local_board = BoardStore(cfg, persist=True)
             local_board.update_item("issue:10", {"priority": "P3"})
@@ -62,6 +64,11 @@ class BoardLabelPriorityTests(unittest.TestCase):
             by_id_local = {item["id"]: item for item in updated["items"]}
             self.assertEqual(by_id_local["issue:10"]["priority"], "P3")
             self.assertEqual(by_id_local["issue:11"]["priority"], "P2")
+
+            local_board.update_item("issue:10", {"priority": None})
+            cleared = local_board.payload(snapshot)
+            by_id_cleared = {item["id"]: item for item in cleared["items"]}
+            self.assertIsNone(by_id_cleared["issue:10"]["priority"])
 
 
 if __name__ == "__main__":
