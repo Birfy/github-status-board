@@ -79,6 +79,72 @@ def _parse_ts(value: str | None) -> float:
         return 0.0
 
 
+PRIORITY_ORDER = ("P0", "P1", "P2", "P3")
+LEGACY_PRIORITY_MAP = {
+    "bug/p0": "P0",
+    "bug/p1": "P1",
+    "priority/major": "P1",
+    "bug/p2": "P2",
+    "bug/p3": "P3",
+}
+
+
+def priority_from_labels(labels: list | None) -> str | None:
+    """Derive P0..P3 from GitHub labels (`priority:P0..P3`, with legacy fallback)."""
+    found: set[str] = set()
+    for label in labels or []:
+        name = label if isinstance(label, str) else (label.get("name") if isinstance(label, dict) else None)
+        if not name:
+            continue
+        low = name.lower()
+        if low.startswith("priority:p") and low[10:] in ("0", "1", "2", "3"):
+            found.add("P" + low[10:])
+        elif low in LEGACY_PRIORITY_MAP:
+            found.add(LEGACY_PRIORITY_MAP[low])
+    for level in PRIORITY_ORDER:
+        if level in found:
+            return level
+    return None
+
+
+ISSUE_TYPES = ("bug", "feature", "rfc", "documentation", "performance", "regression", "question", "dependencies")
+
+
+def labels_taxonomy(labels: list | None) -> dict:
+    """Extract converged priority, area, source, channel, and type dimensions from labels."""
+    areas: set[str] = set()
+    sources: set[str] = set()
+    channels: set[str] = set()
+    types: set[str] = set()
+    for label in labels or []:
+        name = label if isinstance(label, str) else (label.get("name") if isinstance(label, dict) else None)
+        if not name:
+            continue
+        low = name.lower()
+        if low.startswith("area:"):
+            areas.add(name)
+        elif low == "source:in-app":
+            sources.add("source:user-feedback")
+            channels.add("channel:in-app")
+        elif low == "user_feedback":
+            sources.add("source:user-feedback")
+        elif low.startswith("source:"):
+            sources.add(name)
+        elif low.startswith("channel:"):
+            channels.add(name)
+        elif low == "enhancement":
+            types.add("feature")
+        elif low in ISSUE_TYPES:
+            types.add(low)
+    return {
+        "priority": priority_from_labels(labels),
+        "areas": sorted(areas, key=str.casefold),
+        "sources": sorted(sources, key=str.casefold),
+        "channels": sorted(channels, key=str.casefold),
+        "types": sorted(types, key=str.casefold),
+    }
+
+
 class BoardError(ValueError):
     """Invalid board request (bad id, unknown column, ...)."""
 
@@ -167,9 +233,17 @@ class BoardStore:
                 self._save()
             for item in items:
                 stored = self.state["items"].get(item["id"], {})
+                tax = labels_taxonomy(item.get("labels"))
                 item["status"] = stored.get("status")
                 item["status_by"] = stored.get("status_by")
-                item["priority"] = stored.get("priority")
+                if stored.get("priority_by") == "manual":
+                    item["priority"] = stored.get("priority")
+                else:
+                    item["priority"] = stored.get("priority") or tax["priority"]
+                item["areas"] = tax["areas"]
+                item["sources"] = tax["sources"]
+                item["channels"] = tax["channels"]
+                item["types"] = tax["types"]
                 item["iteration"] = stored.get("iteration")
                 item["note"] = stored.get("note")
                 item["order"] = stored.get("order")
@@ -305,6 +379,10 @@ class BoardStore:
             return sorted({v for v in values if v}, key=str.casefold)
         return {
             "labels": uniq(l["name"] for i in items for l in i["labels"]),
+            "areas": uniq(a for i in items for a in (i.get("areas") or [])),
+            "sources": uniq(s for i in items for s in (i.get("sources") or [])),
+            "channels": uniq(c for i in items for c in (i.get("channels") or [])),
+            "types": uniq(t for i in items for t in (i.get("types") or [])),
             "assignees": uniq(a for i in items for a in i["assignees"]),
             "authors": uniq(i["author"] for i in items),
             "milestones": uniq(i["milestone"] for i in items),
@@ -346,6 +424,7 @@ class BoardStore:
                 if stored.get("priority") != priority:
                     self._record("priority", item_id, {"from": stored.get("priority"), "to": priority})
                 stored["priority"] = priority
+                stored["priority_by"] = "manual"
             if "iteration" in changes:
                 iteration = self._clean_text(changes["iteration"], 40)
                 if stored.get("iteration") != iteration:

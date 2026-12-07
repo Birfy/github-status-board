@@ -6,6 +6,34 @@
   const itemId=/^(issue|pr):\d+$/;
   const text=(value,max)=>value==null?null:String(value).trim().slice(0,max)||null;
   const now=()=>new Date().toISOString();
+  const LEGACY_PRIORITY={'bug/p0':'P0','bug/p1':'P1','priority/major':'P1','bug/p2':'P2','bug/p3':'P3'};
+  const ISSUE_TYPES=new Set(['bug','feature','rfc','documentation','performance','regression','question','dependencies']);
+  function priorityFromLabels(labels){
+    const found=new Set();
+    for(const l of labels||[]){
+      const name=(typeof l==='string'?l:l?.name)||'';
+      const low=name.toLowerCase();
+      if(/^priority:p[0-3]$/.test(low))found.add('P'+low.slice(-1));
+      else if(LEGACY_PRIORITY[low])found.add(LEGACY_PRIORITY[low]);
+    }
+    for(const p of ['P0','P1','P2','P3'])if(found.has(p))return p;
+    return null;
+  }
+  function labelTaxonomy(labels){
+    const areas=new Set(),sources=new Set(),channels=new Set(),types=new Set();
+    for(const l of labels||[]){
+      const name=(typeof l==='string'?l:l?.name)||'';
+      const low=name.toLowerCase();
+      if(low.startsWith('area:'))areas.add(name);
+      else if(low==='source:in-app'){sources.add('source:user-feedback');channels.add('channel:in-app');}
+      else if(low==='user_feedback')sources.add('source:user-feedback');
+      else if(low.startsWith('source:'))sources.add(name);
+      else if(low.startsWith('channel:'))channels.add(name);
+      else if(low==='enhancement')types.add('feature');
+      else if(ISSUE_TYPES.has(low))types.add(low);
+    }
+    return {priority:priorityFromLabels(labels),areas:[...areas].sort(),sources:[...sources].sort(),channels:[...channels].sort(),types:[...types].sort()};
+  }
   const base=()=>({version:1,repo:snapshot.repo,fields:clone(snapshot.board.fields),rules:clone(snapshot.board.rules),items:{},aliases:{},history:[]});
   function validate(doc){
     if(!doc || typeof doc!=='object' || Array.isArray(doc) || (doc.repo && doc.repo!==snapshot.repo))throw Error('文件不属于当前仓库或格式无效');
@@ -23,7 +51,7 @@
     for(const k of Object.keys(out.rules))if(doc.rules && k in doc.rules)out.rules[k]=k.endsWith('_status')?text(doc.rules[k],40):k==='closed_window_days'?Math.max(1,Math.min(365,Number(doc.rules[k])||30)):!!doc.rules[k];
     for(const [id,item] of Object.entries(doc.items||{}).slice(0,10000)){
       if(!itemId.test(id)||!item||typeof item!=='object')continue;
-      out.items[id]={status:text(item.status,40),status_by:text(item.status_by,40),status_at:text(item.status_at,40),priority:['P0','P1','P2','P3'].includes(item.priority)?item.priority:null,iteration:text(item.iteration,40),note:text(item.note,2000),order:Number.isFinite(item.order)?item.order:null};
+      out.items[id]={status:text(item.status,40),status_by:text(item.status_by,40),status_at:text(item.status_at,40),priority:['P0','P1','P2','P3'].includes(item.priority)?item.priority:null,priority_by:text(item.priority_by,20),iteration:text(item.iteration,40),note:text(item.note,2000),order:Number.isFinite(item.order)?item.order:null};
     }
     for(const [login,alias] of Object.entries(doc.aliases||{}))if(/^[a-z\d-]{1,60}$/i.test(login))out.aliases[login]=text(alias,60);
     out.history=Array.isArray(doc.history)?doc.history.slice(-300).map(h=>Object.fromEntries(['at','kind','item','actor','from','to','reason'].filter(k=>typeof h[k]==='string').map(k=>[k,h[k].slice(0,120)]))):[];
@@ -53,14 +81,16 @@
         }
       }
       if(target!==s.status){record('status',i.id,s.status,target,'rule');Object.assign(s,{status:target,status_by:by,status_at:now()});}
-      Object.assign(i,{status:s.status,status_by:s.status_by,priority:s.priority||null,iteration:s.iteration||null,note:s.note||null,order:s.order??null});
+      const tax=labelTaxonomy(i.labels);
+      const priority=s.priority_by==='manual'?(s.priority||null):(s.priority||i.priority||tax.priority);
+      Object.assign(i,{status:s.status,status_by:s.status_by,priority,areas:tax.areas,sources:tax.sources,channels:tax.channels,types:tax.types,iteration:s.iteration||null,note:s.note||null,order:s.order??null});
       const alias=login=>Object.hasOwn(state.aliases,login)?state.aliases[login]||login:login;
       i.author_name=alias(i.author);i.assignee_names=i.assignees.map(alias);
     }
     result.items.sort((a,b)=>(a.order??1e9)-(b.order??1e9)||new Date(b.updated_at)-new Date(a.updated_at));
     const uniq=values=>[...new Set(values.filter(Boolean))].sort();
     result.fields=clone(state.fields);result.rules=clone(rules);result.aliases=clone(state.aliases);result.history=clone(state.history).reverse().slice(0,40);
-    result.facets={labels:uniq(result.items.flatMap(i=>i.labels.map(l=>l.name))),assignees:uniq(result.items.flatMap(i=>i.assignees)),authors:uniq(result.items.map(i=>i.author)),milestones:uniq(result.items.map(i=>i.milestone)),iterations:uniq([...state.fields.iterations,...result.items.map(i=>i.iteration)]),priorities:['P0','P1','P2','P3'],statuses:names};
+    result.facets={labels:uniq(result.items.flatMap(i=>i.labels.map(l=>l.name))),areas:uniq(result.items.flatMap(i=>i.areas||[])),sources:uniq(result.items.flatMap(i=>i.sources||[])),channels:uniq(result.items.flatMap(i=>i.channels||[])),types:uniq(result.items.flatMap(i=>i.types||[])),assignees:uniq(result.items.flatMap(i=>i.assignees)),authors:uniq(result.items.map(i=>i.author)),milestones:uniq(result.items.map(i=>i.milestone)),iterations:uniq([...state.fields.iterations,...result.items.map(i=>i.iteration)]),priorities:['P0','P1','P2','P3'],statuses:names};
     result.counts={total:result.items.length,issues:result.items.filter(i=>i.kind==='issue').length,prs:result.items.filter(i=>i.kind==='pr').length,open:result.items.filter(i=>i.state==='open').length};
     if(persist)save();result.storage_warning=storageWarning;return result;
   }
@@ -75,6 +105,7 @@
       if(s[field]!==cleaned)record(field,id,s[field],cleaned);
       s[field]=cleaned;
       if(field==='status')Object.assign(s,{status_by:'manual',status_at:now()});
+      if(field==='priority')s.priority_by='manual';
       if(field==='iteration'&&cleaned&&!state.fields.iterations.includes(cleaned))state.fields.iterations.push(cleaned);
     }
   }

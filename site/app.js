@@ -52,7 +52,7 @@
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
   const loadCovSort = () => { try { return localStorage.getItem(COV_SORT_KEY) === 'lines' ? 'lines' : 'name'; } catch (e) { return 'name'; } };
-  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), e2eGateView: { tier: '', suite: 'ALL', status: '', q: '', caseRaw: '', metric: 'score', range: 7 }, nightlyView: { range: 14, day: '', tileId: '', metric: '' }, nightlyRunJobs: {}, nightlyRunLoading: new Set(), perfView: { machine: '', gate: 'all', range: 14, day: '', metric: 'chat', comp: '', demo: true }, summaryView: { tab: '', case: '', metric: 'score', status: '', q: '' }, uiE2eView: { branches: [], range: 14, runId: '', filter: 'all', category: '', q: '' }, pollTimer: null };
+  const STATE = { snap: null, status: null, tab: 'overview', views: loadViews(), line: loadLine(), covOpen: new Set(), covSort: loadCovSort(), sort: {}, filters: { issueQ: '', issuePriority: '', issueArea: '', issueSource: '', issueChannel: '', issueType: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, coverageWeekOffset: 0, e2e: null, e2eSteps: {}, e2eFilter: { status: '', q: '' }, e2eLoading: new Set(), e2eErrors: new Set(), e2eCollapsed: new Set(), e2eGateView: { tier: '', suite: 'ALL', status: '', q: '', caseRaw: '', metric: 'score', range: 7 }, nightlyView: { range: 14, day: '', tileId: '', metric: '' }, nightlyRunJobs: {}, nightlyRunLoading: new Set(), perfView: { machine: '', gate: 'all', range: 14, day: '', metric: 'chat', comp: '', demo: true }, summaryView: { tab: '', case: '', metric: 'score', status: '', q: '' }, uiE2eView: { branches: [], range: 14, runId: '', filter: 'all', category: '', q: '' }, pollTimer: null };
   const returnParams = new URLSearchParams(location.search);
   const returnFocus = { line: returnParams.get('returnLine'), caseName: returnParams.get('returnCase'), pending: !!returnParams.get('returnCase'),
     e2eKey: returnParams.get('returnE2E'), e2ePending: !!returnParams.get('returnE2E') };
@@ -601,15 +601,67 @@
   }
   const drawTrends = () => ['issues', 'prs'].forEach(drawTrend);
 
+  const LEGACY_PRIORITY_LABELS = { 'bug/p0': 'P0', 'bug/p1': 'P1', 'priority/major': 'P1', 'bug/p2': 'P2', 'bug/p3': 'P3' };
+  const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+  const PRIORITY_TONE = { P0: 'bad', P1: 'warn', P2: 'warn', P3: 'none' };
+  function issuePriority(labels) {
+    const found = new Set();
+    for (const l of labels || []) {
+      const low = String(typeof l === 'string' ? l : l?.name || '').toLowerCase();
+      if (/^priority:p[0-3]$/.test(low)) found.add('P' + low.slice(-1));
+      else if (LEGACY_PRIORITY_LABELS[low]) found.add(LEGACY_PRIORITY_LABELS[low]);
+    }
+    for (const p of ['P0', 'P1', 'P2', 'P3']) if (found.has(p)) return p;
+    return '';
+  }
+  function issueDimValues(labels, prefix) {
+    const out = new Set();
+    for (const l of labels || []) {
+      const name = String(typeof l === 'string' ? l : l?.name || '');
+      const low = name.toLowerCase();
+      if (low.startsWith(prefix)) {
+        if (prefix === 'source:' && low === 'source:in-app') out.add('source:user-feedback');
+        else out.add(name);
+      } else if (prefix === 'source:' && low === 'user_feedback') {
+        out.add('source:user-feedback');
+      } else if (prefix === 'channel:' && low === 'source:in-app') {
+        out.add('channel:in-app');
+      }
+    }
+    return [...out].sort();
+  }
+
+  const ISSUE_TYPES_SET = new Set(['bug', 'feature', 'rfc', 'documentation', 'performance', 'regression', 'question', 'dependencies']);
+  function issueTypes(labels) {
+    const out = new Set();
+    for (const l of labels || []) {
+      const low = String(typeof l === 'string' ? l : l?.name || '').toLowerCase();
+      if (low === 'enhancement') out.add('feature');
+      else if (ISSUE_TYPES_SET.has(low)) out.add(low);
+    }
+    return [...out].sort();
+  }
+  function hasAnyLabel(labels, targets) {
+    for (const l of labels || []) {
+      const low = String(typeof l === 'string' ? l : l?.name || '').toLowerCase();
+      if (targets.has(low)) return true;
+    }
+    return false;
+  }
+
   function renderIssues(sec) {
     const d = sec?.data;
     let html = sectionState(sec, 'Issue');
     if (!d) return html;
+    const needsTriageCount = d.items.filter((i) => hasAnyLabel(i.labels, new Set(['needs-triage', 'needs triage']))).length;
+    const needsHumanCount = d.items.filter((i) => hasAnyLabel(i.labels, new Set(['bot-needs-human', 'need-human']))).length;
     html += tiles([
       { label: '开放', value: n(d.open_count), sub: d.truncated ? '列表已截断（只取前 500）' : '' },
       { label: '已关闭（累计）', value: n(d.counts.closed_total) },
       { label: '30 天新增', value: n(d.counts.opened_30d), sub: `7 天 ${n(d.counts.opened_7d)}` },
       { label: '30 天关闭', value: n(d.counts.closed_30d), sub: `7 天 ${n(d.counts.closed_7d)}` },
+      { label: '待分诊', value: n(needsTriageCount), tone: needsTriageCount ? 'warn' : '', sub: 'needs-triage' },
+      { label: '需人工决策', value: n(needsHumanCount), tone: needsHumanCount ? 'bad' : '', sub: 'bot-needs-human' },
       { label: `陈旧（≥${d.stale_days_threshold} 天无更新）`, value: n(d.stale_count), tone: d.stale_count ? 'warn' : '' },
       { label: '无人认领', value: n(d.unassigned_count), tone: d.unassigned_count ? 'warn' : '' },
       { label: '无标签', value: n(d.unlabeled_count) },
@@ -617,7 +669,40 @@
       { label: '中位年龄', value: days(d.median_age_days), sub: `最老 ${days(d.oldest_age_days)}` },
     ]);
     html += trendSection('issues');
+    const prioCounts = { P0: 0, P1: 0, P2: 0, P3: 0, '': 0 };
+    const areaCounts = new Map();
+    const sourceChannelCounts = new Map();
+    for (const item of d.items) {
+      prioCounts[issuePriority(item.labels)] += 1;
+      for (const a of issueDimValues(item.labels, 'area:')) areaCounts.set(a, (areaCounts.get(a) || 0) + 1);
+      for (const s of issueDimValues(item.labels, 'source:')) sourceChannelCounts.set(s, (sourceChannelCounts.get(s) || 0) + 1);
+      for (const c of issueDimValues(item.labels, 'channel:')) sourceChannelCounts.set(c, (sourceChannelCounts.get(c) || 0) + 1);
+    }
+    const prioBars = [
+      { key: 'P0', color: 'b60205', label: 'priority:P0' },
+      { key: 'P1', color: 'd93f0b', label: 'priority:P1' },
+      { key: 'P2', color: 'fbca04', label: 'priority:P2' },
+      { key: 'P3', color: 'e99695', label: 'priority:P3' },
+      { key: '', color: '999', label: '未定级' },
+    ].filter((x) => prioCounts[x.key] > 0).map((x) => ({
+      label: x.label,
+      labelHtml: `<span class="label-chip"><span class="sw" style="background:#${x.color}"></span>${esc(x.label)}</span>`,
+      value: prioCounts[x.key],
+    }));
+    const areaBars = [...areaCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => ({
+      label: name,
+      labelHtml: `<span class="label-chip"><span class="sw" style="background:#1d76db"></span>${esc(name)}</span>`,
+      value: count,
+    }));
+    const sourceChannelBars = [...sourceChannelCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name, count]) => ({
+      label: name,
+      labelHtml: `<span class="label-chip"><span class="sw" style="background:#${name.startsWith('source:') ? '5319e7' : '0075ca'}"></span>${esc(name)}</span>`,
+      value: count,
+    }));
     html += `<div class="grid">
+      ${card('优先级分布', bars(prioBars, { emptyText: '暂无开放 Issue' }), { sub: 'priority:P0..P3（兼容旧 bug/P*）' })}
+      ${card('区域分布', bars(areaBars, { emptyText: '开放 Issue 尚未打 area:* 标签' }), { sub: '按 area:* 模块维度' })}
+      ${card('来源与渠道', bars(sourceChannelBars, { emptyText: '开放 Issue 尚未打 source:*/channel:* 标签' }), { sub: 'source:* × channel:*（兼容旧标签）' })}
       ${card('标签分布', bars(d.labels.map((l) => ({ label: l.name, labelHtml: `<span class="label-chip"><span class="sw" style="background:#${esc(l.color || '999')}"></span>${esc(l.name)}</span>`, value: l.count })), { emptyText: '开放 Issue 都没有标签' }) + (d.unused_labels.length ? `<div class="muted" style="margin-top:8px">仓库另有 ${d.unused_labels.length} 个标签未用于任何开放 Issue：${esc(d.unused_labels.join('、'))}</div>` : ''), { sub: '按开放 Issue 计数' })}
       ${card('认领负载', bars(d.assignee_load.map((a) => ({ label: a.login, value: a.count })), { emptyText: '所有开放 Issue 均无人认领' }), { sub: '按 assignee' })}
       ${card('里程碑', bars(d.milestones.map((m) => ({ label: m.name, value: m.count }))))}
@@ -625,9 +710,23 @@
     // Drill-down list with filters.
     const f = STATE.filters;
     const labels = [...new Set(d.items.flatMap((i) => i.labels.map((l) => l.name)))].sort();
+    const areas = [...new Set(d.items.flatMap((i) => issueDimValues(i.labels, 'area:')))].sort();
+    const sources = [...new Set(d.items.flatMap((i) => issueDimValues(i.labels, 'source:')))].sort();
+    const channels = [...new Set(d.items.flatMap((i) => issueDimValues(i.labels, 'channel:')))].sort();
+    const types = [...new Set(d.items.flatMap((i) => issueTypes(i.labels)))].sort();
     const assignees = [...new Set(d.items.flatMap((i) => i.assignees))].sort();
     let rows = d.items;
     if (f.issueQ) rows = rows.filter((i) => `${i.number} ${i.title} ${i.author}`.toLowerCase().includes(f.issueQ.toLowerCase()));
+    if (f.issuePriority === '__none__') rows = rows.filter((i) => !issuePriority(i.labels));
+    else if (f.issuePriority) rows = rows.filter((i) => issuePriority(i.labels) === f.issuePriority);
+    if (f.issueArea === '__none__') rows = rows.filter((i) => !issueDimValues(i.labels, 'area:').length);
+    else if (f.issueArea) rows = rows.filter((i) => issueDimValues(i.labels, 'area:').includes(f.issueArea));
+    if (f.issueSource === '__none__') rows = rows.filter((i) => !issueDimValues(i.labels, 'source:').length);
+    else if (f.issueSource) rows = rows.filter((i) => issueDimValues(i.labels, 'source:').includes(f.issueSource));
+    if (f.issueChannel === '__none__') rows = rows.filter((i) => !issueDimValues(i.labels, 'channel:').length);
+    else if (f.issueChannel) rows = rows.filter((i) => issueDimValues(i.labels, 'channel:').includes(f.issueChannel));
+    if (f.issueType === '__none__') rows = rows.filter((i) => !issueTypes(i.labels).length);
+    else if (f.issueType) rows = rows.filter((i) => issueTypes(i.labels).includes(f.issueType));
     if (f.issueLabel === '__none__') rows = rows.filter((i) => !i.labels.length);
     else if (f.issueLabel) rows = rows.filter((i) => i.labels.some((l) => l.name === f.issueLabel));
     if (f.issueAssignee === '__none__') rows = rows.filter((i) => !i.assignees.length);
@@ -636,6 +735,11 @@
     const preview = d.preview_total > d.items.length ? ` · 列表显示最近更新的 ${d.items.length} / ${d.preview_total} 个` : '';
     const filters = `<div class="filters">
       <input type="text" data-filter="issueQ" placeholder="搜索编号 / 标题 / 作者" value="${esc(f.issueQ)}">
+      <select data-filter="issuePriority"><option value="">全部优先级</option><option value="__none__" ${f.issuePriority === '__none__' ? 'selected' : ''}>未定级</option>${['P0', 'P1', 'P2', 'P3'].map((p) => `<option value="${p}" ${f.issuePriority === p ? 'selected' : ''}>priority:${p}</option>`).join('')}</select>
+      <select data-filter="issueArea"><option value="">全部区域</option><option value="__none__" ${f.issueArea === '__none__' ? 'selected' : ''}>无区域</option>${areas.map((a) => `<option ${f.issueArea === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select>
+      <select data-filter="issueSource"><option value="">全部来源</option><option value="__none__" ${f.issueSource === '__none__' ? 'selected' : ''}>无来源</option>${sources.map((s) => `<option ${f.issueSource === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select>
+      <select data-filter="issueChannel"><option value="">全部渠道</option><option value="__none__" ${f.issueChannel === '__none__' ? 'selected' : ''}>无渠道</option>${channels.map((c) => `<option ${f.issueChannel === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+      <select data-filter="issueType"><option value="">全部类型</option><option value="__none__" ${f.issueType === '__none__' ? 'selected' : ''}>无类型</option>${types.map((t) => `<option ${f.issueType === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
       <select data-filter="issueLabel"><option value="">全部标签</option><option value="__none__" ${f.issueLabel === '__none__' ? 'selected' : ''}>无标签</option>${labels.map((l) => `<option ${f.issueLabel === l ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
       <select data-filter="issueAssignee"><option value="">全部认领人</option><option value="__none__" ${f.issueAssignee === '__none__' ? 'selected' : ''}>无人认领</option>${assignees.map((a) => `<option ${f.issueAssignee === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select>
     </div>`;
@@ -643,6 +747,8 @@
     if (STATE.views.issues === 'board') return html + boardMount('issue');
     html += `<div class="card work-table">${table('iss-all', [
       { key: 'number', label: '#', num: true, render: (i) => link(i.url, `#${i.number}`) },
+      { key: 'priority', label: '优先级', render: (i) => { const p = issuePriority(i.labels); return p ? badge(p, PRIORITY_TONE[p] ?? '') : '<span class="muted">—</span>'; }, sort: (i) => { const p = issuePriority(i.labels); return p ? PRIORITY_RANK[p] : 9; } },
+      { key: 'area', label: '区域', render: (i) => { const as = issueDimValues(i.labels, 'area:'); return as.length ? as.map((a) => badge(a.slice(5), 'info')).join(' ') : '<span class="muted">—</span>'; }, sort: (i) => issueDimValues(i.labels, 'area:').join(',') },
       { key: 'title', label: '标题', render: (i) => `${link(i.url, esc(i.title))}<div class="sub">${labelChips(i.labels)}${i.milestone ? ` · ${esc(i.milestone)}` : ''}</div>` },
       { key: 'author', label: '作者' },
       { key: 'assignees', label: '认领', render: (i) => (i.assignees.length ? esc(i.assignees.join(', ')) : '<span class="muted">—</span>'), sort: (i) => i.assignees.join(',') },

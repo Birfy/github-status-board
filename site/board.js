@@ -10,7 +10,7 @@
   const MARKER = 'github-status-board';
   const LS_KEY = 'gsb.board.prefs';
   const NONE = '__none__';
-  const GROUPS = { status: '状态', priority: '优先级', iteration: '迭代', assignee: '负责人', label: '标签', milestone: '里程碑', author: '作者' };
+  const GROUPS = { status: '状态', priority: '优先级', area: '区域', source: '来源', channel: '渠道', type: '类型', iteration: '迭代', assignee: '负责人', label: '标签', milestone: '里程碑', author: '作者' };
   const SCOPES = { issue: { tab: 'issues', name: 'Issue' }, pr: { tab: 'prs', name: 'PR' } };
   const DRAGGABLE = new Set(['status', 'priority', 'iteration']);
   const PRIORITY_TONE = { P0: 'bad', P1: 'serious', P2: 'warn', P3: '' };
@@ -22,7 +22,7 @@
   Object.defineProperty(B, 'prefs', { get: () => B.prefsBy[B.scope] });
 
   function loadPrefs(scope) {
-    const base = { group: 'status', equal: true, filters: { q: '', state: '', label: '', assignee: '', author: '', priority: '', iteration: '', milestone: '' } };
+    const base = { group: 'status', equal: true, filters: { q: '', state: '', priority: '', area: '', source: '', channel: '', type: '', label: '', assignee: '', author: '', iteration: '', milestone: '' } };
     try {
       const saved = JSON.parse(localStorage.getItem(`${LS_KEY}.${scope}`) || '{}');
       return { ...base, ...saved, group: GROUPS[saved.group] ? saved.group : base.group, filters: { ...base.filters, ...(saved.filters || {}) } };
@@ -66,7 +66,11 @@
       if (ageSel != null && H.ageBucketOf(i.age_days) !== ageSel) return false;
       if (f.state === 'open' && i.state !== 'open') return false;
       if (f.state === 'closed' && i.state !== 'closed') return false;
-      if (f.label && !i.labels.some((l) => l.name === f.label)) return false;
+      if (f.label === NONE ? i.labels.length : f.label && !i.labels.some((l) => l.name === f.label)) return false;
+      if (f.area === NONE ? (i.areas || []).length : f.area && !(i.areas || []).includes(f.area)) return false;
+      if (f.source === NONE ? (i.sources || []).length : f.source && !(i.sources || []).includes(f.source)) return false;
+      if (f.channel === NONE ? (i.channels || []).length : f.channel && !(i.channels || []).includes(f.channel)) return false;
+      if (f.type === NONE ? (i.types || []).length : f.type && !(i.types || []).includes(f.type)) return false;
       if (f.assignee === NONE ? i.assignees.length : f.assignee && !i.assignees.includes(f.assignee)) return false;
       if (f.author && i.author !== f.author) return false;
       if (f.priority === NONE ? i.priority : f.priority && i.priority !== f.priority) return false;
@@ -80,6 +84,10 @@
     switch (group) {
       case 'status': return [item.status || NONE];
       case 'priority': return [item.priority || NONE];
+      case 'area': return (item.areas || []).length ? item.areas : [NONE];
+      case 'source': return (item.sources || []).length ? item.sources : [NONE];
+      case 'channel': return (item.channels || []).length ? item.channels : [NONE];
+      case 'type': return (item.types || []).length ? item.types : [NONE];
       case 'iteration': return [item.iteration || NONE];
       case 'assignee': return item.assignees.length ? item.assignees : [NONE];
       case 'label': return item.labels.length ? item.labels.map((l) => l.name) : [NONE];
@@ -94,7 +102,7 @@
     const put = (key, item) => { if (!buckets.has(key)) buckets.set(key, []); buckets.get(key).push(item); };
     items.forEach((i) => groupKeys(i, group).forEach((k) => put(k, i)));
     let keys = [];
-    const noneLabel = { status: '未分类', priority: '未设置', iteration: '未设置', assignee: '未指派', label: '无标签', milestone: '无里程碑', author: '未知' }[group];
+    const noneLabel = { status: '未分类', priority: '未设置', area: '无区域', source: '无来源', channel: '无渠道', type: '无类型', iteration: '未设置', assignee: '未指派', label: '无标签', milestone: '无里程碑', author: '未知' }[group];
     if (group === 'status') keys = d.fields.status.options.map((o) => o.name);
     else if (group === 'priority') keys = d.fields.priority.options.map((o) => o.name);
     else if (group === 'iteration') keys = d.facets.iterations;
@@ -141,7 +149,7 @@
   function toolbarHtml(items) {
     const d = B.data, f = B.prefs.filters, p = B.prefs;
     const sel = (name, list, cur, allLabel, noneLabel) => `<select data-bfilter="${name}"><option value="">${allLabel}</option>${noneLabel ? `<option value="${NONE}"${cur === NONE ? ' selected' : ''}>${noneLabel}</option>` : ''}${list.map((x) => { const [v, l] = Array.isArray(x) ? x : [x, x]; return `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`; }).join('')}</select>`;
-    const chips = Object.entries(f).filter(([k, v]) => v).map(([k, v]) => `<span class="chip">${esc({ q: '搜索', state: '状态', label: '标签', assignee: '负责人', author: '作者', priority: '优先级', iteration: '迭代', milestone: '里程碑' }[k])}: ${esc(v === NONE ? '无' : v)} <button data-bclear="${k}">×</button></span>`).join('');
+    const chips = Object.entries(f).filter(([k, v]) => v).map(([k, v]) => `<span class="chip">${esc({ q: '搜索', state: '状态', priority: '优先级', area: '区域', source: '来源', channel: '渠道', type: '类型', label: '标签', assignee: '负责人', author: '作者', iteration: '迭代', milestone: '里程碑' }[k])}: ${esc(v === NONE ? '无' : (k === 'priority' ? `priority:${v}` : v))} <button data-bclear="${k}">×</button></span>`).join('');
     const summary = p.group === 'status' ? columns(items).map((c) => `<span class="sum ${c.over ? 'over' : ''}" style="--col:${c.color ? COLOR_VAR(c.color) : 'var(--axis)'}"><i></i>${esc(c.label)} <b>${c.items.length}</b>${c.limit ? `<span class="muted">/${c.limit}</span>` : ''}</span>`).join('') : '';
     return `<div class="board-toolbar">
       <div class="seg" data-bpref="group"><span class="seg-label">分组</span>${Object.entries(GROUPS).map(([k, l]) => `<button class="${p.group === k ? 'on' : ''}" data-val="${k}">${l}</button>`).join('')}</div>
@@ -154,8 +162,10 @@
     <div class="board-filters">
       <input type="search" data-bfilter="q" placeholder="搜索编号 / 标题 / 备注" value="${esc(f.q)}">
       ${sel('state', [['open', '只看开放'], ['closed', '只看已关闭']], f.state, '开放 + 最近关闭')}
-      ${sel('label', d.facets.labels, f.label, '全部标签', '无标签')}${sel('assignee', d.facets.assignees, f.assignee, '全部负责人', '未指派')}
-      ${sel('author', d.facets.authors, f.author, '全部作者')}${sel('priority', d.facets.priorities, f.priority, '全部优先级', '未设置')}
+      ${sel('priority', d.facets.priorities.map((x) => [x, `priority:${x}`]), f.priority, '全部优先级', '未设置')}${sel('area', d.facets.areas || [], f.area, '全部区域', '无区域')}
+      ${sel('source', d.facets.sources || [], f.source, '全部来源', '无来源')}${sel('channel', d.facets.channels || [], f.channel, '全部渠道', '无渠道')}
+      ${sel('type', d.facets.types || [], f.type, '全部类型', '无类型')}${sel('label', d.facets.labels, f.label, '全部标签', '无标签')}
+      ${sel('assignee', d.facets.assignees, f.assignee, '全部负责人', '未指派')}${sel('author', d.facets.authors, f.author, '全部作者')}
       ${sel('iteration', d.facets.iterations, f.iteration, '全部迭代', '未设置')}${sel('milestone', d.facets.milestones, f.milestone, '全部里程碑', '无里程碑')}
       <span class="muted small">${items.length} / ${d.items.filter((i) => i.kind === B.scope).length} 张卡</span>
     </div>
@@ -182,7 +192,7 @@
     if (!B.data) { root.innerHTML = `<div class="skeleton"><span class="spinner"></span>装配看板…</div>`; return; }
     if(B.data.storage_warning) B.error=B.data.storage_warning;
     const items = filtered();
-    let html = '<div class="board-controls"><p class="board-local-note">GitHub 工作项由快照更新；优先级、迭代、备注和列设置仅保存在本浏览器，不会同步给其他成员。</p>'+toolbarHtml(items);
+    let html = '<div class="board-controls"><p class="board-local-note">GitHub 工作项由快照更新，优先级默认从 GitHub 标签（priority:P0..P3）同步；本地改动、迭代、备注和列设置仅保存在本浏览器，不会同步给其他成员。</p>'+toolbarHtml(items);
     if (B.error) html += `<div class="banner warn"><span class="icon">▲</span><div>${esc(B.error)}</div></div>`;
     if (B.historyOpen) html += historyHtml();
     html += '</div>';
